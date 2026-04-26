@@ -1,0 +1,7 @@
+.git
+.gocache
+ddm.log
+ddmdb.sqlite
+*.log
+*.sqlite
+*.sqlite-*

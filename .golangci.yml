@@ -1,0 +1,29 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: false
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - ineffassign
+    - unused
+  settings:
+    errcheck:
+      exclude-functions:
+        - '(*database/sql.Rows).Close'
+        - '(*sql.Rows).Close'
+
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+      - text: 'Error return value of `rows.Close` is not checked'
+        linters:
+          - errcheck
+        source: 'rows\\.Close\\(\\)'
