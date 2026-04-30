@@ -63,13 +63,10 @@ func (s *Server) handleRequest(ctx context.Context, caller peer.ID, callerAddr m
 		}
 		response := rpcResponse{
 			Status:  rpcStatusOK,
-			Configs: make([]rpcConfigRecord, 0, len(configs)),
+			Configs: make([][]byte, 0, len(configs)),
 		}
 		for _, config := range configs {
-			response.Configs = append(response.Configs, rpcConfigRecord{
-				Version: config.Version,
-				Payload: append([]byte(nil), config.Payload...),
-			})
+			response.Configs = append(response.Configs, config.Bytes())
 		}
 		return response
 	case rpcMethodGetSyncBlobs:

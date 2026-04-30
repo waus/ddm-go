@@ -5,16 +5,49 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	configpkg "github.com/waus/ddm-go/pkg/config"
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/proto"
 
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
+
+func mustDecodeHex(value string) []byte {
+	raw, err := hex.DecodeString(value)
+	if err != nil {
+		panic(fmt.Sprintf("decode hex: %v", err))
+	}
+	return raw
+}
+
+func mustBuildDefaultConfigRecord() proto.ConfigRecord {
+	record, err := proto.ParseConfigRecord(mustDecodeHex(
+		"8201d28443a10127a058918519076f1a659431801903e8191ccd5880dff91e2d2fe04b05c94cd448db087c86c1e8a3aa27147cc6a6a29bfb3dad8d85b24e4a4cc2a1a06531603f15f5a41d52b63a53a6d60d647faeb169a12e78d900f22c14bb32e18ab9d99d37403c1860d5b84c6fc0b53b462b9ef193762a84efe6872f72348e210e0584d521a26ee9f983473e2feefe1ff5470abf0f13ea3e8bbd58409fa95a44b0ef9f2ba30a0f389896696ae602067f7f4235afd0e0ec9a269f6071b2e0fe5b01be5f9fd6ce1a29a86b65f45524c44c11d85fbf14609ee04c2cdc06",
+	))
+	if err != nil {
+		panic(fmt.Sprintf("parse default config record: %v", err))
+	}
+	config, err := configpkg.ParseRecord(record)
+	if err != nil {
+		panic(fmt.Sprintf("parse default config record: %v", err))
+	}
+	if config.SeqNo > math.MaxInt64 {
+		panic(fmt.Sprintf("default config seqno %d overflows sqlite INTEGER", config.SeqNo))
+	}
+	if config.ActiveFrom.IsZero() {
+		panic("default config active_from must not be zero")
+	}
+	return record.Clone()
+}
 
 func TestOpenStorageSeedsDefaultConfigRecordWhenTableIsEmpty(t *testing.T) {
 	t.Parallel()
@@ -33,19 +66,84 @@ func TestOpenStorageSeedsDefaultConfigRecordWhenTableIsEmpty(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("expected exactly one seeded config record, got %d", len(records))
 	}
-	want := defaultConfigRecord
+	want := mustBuildDefaultConfigRecord()
 	got := records[0]
-	if got.SeqNo != want.SeqNo {
-		t.Fatalf("seeded config seqno = %d, want %d", got.SeqNo, want.SeqNo)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("seeded config blob mismatch")
 	}
-	if !got.ActiveFrom.Equal(want.ActiveFrom) {
-		t.Fatalf("seeded config active_from = %s, want %s", got.ActiveFrom, want.ActiveFrom)
+	var seqNo int64
+	if err := storage.db.QueryRowContext(
+		context.Background(),
+		`SELECT seqno FROM config LIMIT 1;`,
+	).Scan(&seqNo); err != nil {
+		t.Fatalf("query seeded config seqno: %v", err)
 	}
-	if got.Record.Version != want.Record.Version {
-		t.Fatalf("seeded config version = %d, want %d", got.Record.Version, want.Record.Version)
+	if seqNo != 1903 {
+		t.Fatalf("seeded config seqno = %d, want 1903", seqNo)
 	}
-	if !bytes.Equal(got.Record.Payload, want.Record.Payload) {
-		t.Fatalf("seeded config payload mismatch")
+
+	number, dirty, err := schemaVersion(context.Background(), storage.db)
+	if err != nil {
+		t.Fatalf("schema version: %v", err)
+	}
+	if number != 1 || dirty {
+		t.Fatalf("schema version = (%d, %v), want (1, false)", number, dirty)
+	}
+}
+
+func TestOpenStorageRejectsDirtyMigration(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), FileName)
+	dbConn, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	mustExec(
+		t,
+		dbConn,
+		`CREATE TABLE schema_version(number INTEGER NOT NULL, dirty BOOLEAN NOT NULL);`,
+	)
+	mustExec(t, dbConn, `INSERT INTO schema_version(number, dirty) VALUES(1, TRUE);`)
+	if err := dbConn.Close(); err != nil {
+		t.Fatalf("close sqlite: %v", err)
+	}
+
+	storage, err := OpenStorage(dbPath)
+	if err == nil {
+		_ = storage.Close()
+		t.Fatal("expected dirty migration error")
+	}
+	if got := err.Error(); !strings.Contains(got, "dirty at version 1") {
+		t.Fatalf("error = %q, want dirty version", got)
+	}
+}
+
+func TestOpenStorageRejectsNewerSchemaVersion(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), FileName)
+	dbConn, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	mustExec(
+		t,
+		dbConn,
+		`CREATE TABLE schema_version(number INTEGER NOT NULL, dirty BOOLEAN NOT NULL);`,
+	)
+	mustExec(t, dbConn, `INSERT INTO schema_version(number, dirty) VALUES(2, FALSE);`)
+	if err := dbConn.Close(); err != nil {
+		t.Fatalf("close sqlite: %v", err)
+	}
+
+	storage, err := OpenStorage(dbPath)
+	if err == nil {
+		_ = storage.Close()
+		t.Fatal("expected newer schema version error")
+	}
+	if got := err.Error(); !strings.Contains(got, "newer than supported version 1") {
+		t.Fatalf("error = %q, want newer schema version", got)
 	}
 }
 

@@ -83,14 +83,15 @@ func (c *SyncSourceClient) GetConfigs(ctx context.Context) ([]proto.ConfigRecord
 
 	out := make([]proto.ConfigRecord, 0, len(response.Configs))
 	for _, config := range response.Configs {
-		payload, err := hex.DecodeString(config.PayloadHex)
+		blob, err := hex.DecodeString(config)
 		if err != nil {
-			return nil, fmt.Errorf("%w: decode config payload: %v", proto.ErrSyncSourceInvalidResponse, err)
+			return nil, fmt.Errorf("%w: decode config record: %v", proto.ErrSyncSourceInvalidResponse, err)
 		}
-		out = append(out, proto.ConfigRecord{
-			Version: config.Version,
-			Payload: payload,
-		})
+		record, err := proto.ParseConfigRecord(blob)
+		if err != nil {
+			return nil, fmt.Errorf("%w: parse config record: %v", proto.ErrSyncSourceInvalidResponse, err)
+		}
+		out = append(out, record)
 	}
 	return out, nil
 }

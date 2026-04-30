@@ -6,12 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
+	configpkg "github.com/waus/ddm-go/pkg/config"
 	"github.com/waus/ddm-go/pkg/db"
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/pow"
-	"github.com/waus/ddm-go/pkg/proto"
 
 	"github.com/google/uuid"
 )
@@ -34,12 +35,13 @@ type Status struct {
 
 // App is the high-level API used by the CLI and TUI.
 type App struct {
-	storage      *db.Storage
-	syncWorker   *syncWorker
-	cancel       context.CancelFunc
-	powWorker    *pow.PowWorker
-	outboxQueue  chan uuid.UUID
-	activeConfig proto.ConfigV1Core
+	storage     *db.Storage
+	syncWorker  *syncWorker
+	cancel      context.CancelFunc
+	powWorker   *pow.PowWorker
+	outboxQueue chan uuid.UUID
+	publishMu   sync.Mutex
+	configs     *configpkg.ConfigManager
 }
 
 // NewApp opens storage in the given workdir and ensures schema exists.
@@ -66,13 +68,17 @@ func NewApp(workdir string) (*App, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	service.cancel = cancel
-	activeConfig, err := service.loadActiveConfigCore(ctx, time.Now().UTC())
+	configs, err := configpkg.NewConfigManager(ctx, storage)
 	if err != nil {
 		_ = storage.Close()
 		return nil, err
 	}
-	service.activeConfig = activeConfig
-	service.syncWorker, err = newSyncSourceWorker(storage, service.processImportedEncryptedMessage, service.currentSyncRuntime)
+	if _, err := configs.ConfigAtUnix(time.Now().UTC().Unix()); err != nil {
+		_ = storage.Close()
+		return nil, err
+	}
+	service.configs = configs
+	service.syncWorker, err = newSyncSourceWorker(storage, configs, service.processImportedEncryptedMessage, service.configs.ConfigAtUnix)
 	if err != nil {
 		_ = storage.Close()
 		return nil, err

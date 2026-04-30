@@ -3,6 +3,12 @@
 Go implementation of the DDM core service. The main entry point for embedded use is
 `github.com/waus/ddm-go/pkg/service`.
 
+## Contents
+
+- [Use as a Library](#use-as-a-library)
+- [TUI](#tui)
+- [Docker](#docker)
+
 ## Use as a Library
 
 Create a service with a local work directory, then use typed accounts and protocol

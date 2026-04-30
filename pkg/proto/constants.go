@@ -68,4 +68,6 @@ var (
 
 	errPowScaleDivisorZero  = simpleError("pow_scale_divisor must not be zero")
 	errConfigSignatureEmpty = simpleError("config signature must not be empty")
+	errConfigRecordEmpty    = simpleError("config record must not be empty")
+	errConfigPayloadEmpty   = simpleError("config payload must not be empty")
 )

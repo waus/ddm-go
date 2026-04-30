@@ -45,6 +45,7 @@ const (
 	modalNone modalKind = iota
 	modalNewAccount
 	modalCompose
+	modalContacts
 )
 
 const (
@@ -78,6 +79,7 @@ type refreshMsg struct {
 	accounts          []model.Account
 	overview          *svc.AccountOverview
 	messages          []model.Message
+	contacts          []model.Contact
 	runtime           svc.Status
 	metricsAt         time.Time
 	metricsValues     map[string]float64
@@ -93,6 +95,17 @@ type newAccountSubmittedMsg struct {
 type composeSubmittedMsg struct {
 	messageID string
 	err       error
+}
+
+type contactsLoadedMsg struct {
+	accountAddress string
+	contacts       []model.Contact
+	err            error
+}
+
+type contactSubmittedMsg struct {
+	contact *model.Contact
+	err     error
 }
 
 type tickMsg time.Time
@@ -127,6 +140,15 @@ type composeForm struct {
 	body        textarea.Model
 }
 
+type contactsForm struct {
+	accounts     []model.Account
+	accountIndex int
+	name         textinput.Model
+	address      textinput.Model
+	focus        int
+	contacts     []model.Contact
+}
+
 type appModel struct {
 	workdir string
 	ctx     context.Context
@@ -142,9 +164,10 @@ type appModel struct {
 	tree      []treeNode
 	treeIndex int
 
-	overview     *svc.AccountOverview
-	messages     []model.Message
-	messageIndex int
+	overview        *svc.AccountOverview
+	messages        []model.Message
+	messageContacts []model.Contact
+	messageIndex    int
 
 	pendingReadSelectionKey string
 	pendingReadMessageID    uuid.UUID
@@ -154,6 +177,7 @@ type appModel struct {
 
 	newAccount newAccountForm
 	compose    composeForm
+	contacts   contactsForm
 
 	status       string
 	errMsg       string

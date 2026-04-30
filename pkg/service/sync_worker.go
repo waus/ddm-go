@@ -18,8 +18,14 @@ var _ proto.Source = (*syncWorker)(nil)
 
 type importedBlobHandler func(ctx context.Context, encrypted proto.EncryptedMessage) error
 
+type configRecordsProvider interface {
+	Records() []proto.ConfigRecord
+	AddRecord(ctx context.Context, record proto.ConfigRecord) error
+}
+
 type syncWorker struct {
 	storage *db.Storage
+	configs configRecordsProvider
 
 	sources   *sourcesPool
 	servers   []model.Server
@@ -30,25 +36,30 @@ type syncWorker struct {
 
 	pool           *model.BlobsTree
 	onImportedBlob importedBlobHandler
-	runtimeConfig  func() proto.ConfigRuntime
+	configAtUnix   func(int64) (proto.ConfigRuntime, error)
 }
 
 func newSyncSourceWorker(
 	storage *db.Storage,
+	configs configRecordsProvider,
 	onImportedBlob importedBlobHandler,
-	runtimeConfig func() proto.ConfigRuntime,
+	configAtUnix func(int64) (proto.ConfigRuntime, error),
 ) (*syncWorker, error) {
-	if runtimeConfig == nil {
-		panic("runtimeConfig must not be nil")
+	if configAtUnix == nil {
+		panic("configAtUnix must not be nil")
 	}
 	if onImportedBlob == nil {
 		panic("onImportedBlob must not be nil")
 	}
+	if configs == nil {
+		panic("configs must not be nil")
+	}
 	w := &syncWorker{
 		storage:        storage,
+		configs:        configs,
 		sources:        newSourcesPool(storage),
 		onImportedBlob: onImportedBlob,
-		runtimeConfig:  runtimeConfig,
+		configAtUnix:   configAtUnix,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -114,22 +125,12 @@ func (w *syncWorker) Stop() {
 }
 
 func (w *syncWorker) GetConfigs(ctx context.Context) ([]proto.ConfigRecord, error) {
-	records, err := w.storage.ListConfigRecords(ctx)
-	if err != nil {
-		return nil, err
-	}
+	records := w.configs.Records()
 	if len(records) == 0 {
 		return nil, fmt.Errorf("config table is empty")
 	}
 
-	out := make([]proto.ConfigRecord, 0, len(records))
-	for _, record := range records {
-		out = append(out, proto.ConfigRecord{
-			Version: record.Record.Version,
-			Payload: append([]byte(nil), record.Record.Payload...),
-		})
-	}
-	return out, nil
+	return records, nil
 }
 
 func (w *syncWorker) GetSyncBlobs(ctx context.Context, ids []proto.SyncBlobID) ([]*proto.SyncBlob, error) {
@@ -324,38 +325,49 @@ func (w *syncWorker) sync(ctx context.Context, prefix string, s *source) error {
 	defer func() {
 		syncSourceOperationDurationMetric.WithLabelValues(s.ID(), "sync", result).Observe(time.Since(startedAt).Seconds())
 	}()
-	if s.Flags().Has(model.SyncSourceFlagSupportTree) {
-		root, err := s.getMessageIndexRoot(ctx)
-		if err != nil {
-			result = syncMetricResult(err)
-			return err
-		}
-		normalizedPrefix, err := proto.NormalizeStreamPrefix(prefix)
-		if err != nil {
-			result = syncMetricResult(err)
-			return err
-		}
-		runtimeConfig := w.runtimeConfig()
-		if root == nil {
-			result = "empty"
-		} else {
-			err = recursiveSync(ctx, runtimeConfig, normalizedPrefix, root, s, &source{Source: w, rating: ratingDefault})
-		}
-		if err == nil && s.Flags().Has(model.SyncSourceFlagWritable) {
-			localRoot, rootErr := w.GetMessageIndexRoot(ctx)
-			if rootErr != nil {
-				err = rootErr
-			} else if localRoot != nil {
-				remaining := reverseSyncPushLimit
-				err = recursiveSyncWithLimit(ctx, runtimeConfig, normalizedPrefix, localRoot, &source{Source: w, rating: ratingDefault}, s, &remaining)
-			}
-		}
-		if err != nil || root != nil || s.Flags().Has(model.SyncSourceFlagWritable) {
-			result = syncMetricResult(err)
-		}
+	configs, err := s.GetConfigs(ctx)
+	if err != nil {
+		result = syncMetricResult(err)
 		return err
 	}
-	return nil
+	for _, record := range configs {
+		if err := w.configs.AddRecord(ctx, record); err != nil {
+			result = syncMetricResult(err)
+			return err
+		}
+	}
+
+	if !s.Flags().Has(model.SyncSourceFlagSupportTree) {
+		return nil
+	}
+	root, err := s.getMessageIndexRoot(ctx)
+	if err != nil {
+		result = syncMetricResult(err)
+		return err
+	}
+	normalizedPrefix, err := proto.NormalizeStreamPrefix(prefix)
+	if err != nil {
+		result = syncMetricResult(err)
+		return err
+	}
+	if root == nil {
+		result = "empty"
+	} else {
+		err = recursiveSync(ctx, w.configAtUnix, normalizedPrefix, root, s, &source{Source: w, rating: ratingDefault})
+	}
+	if err == nil && s.Flags().Has(model.SyncSourceFlagWritable) {
+		localRoot, rootErr := w.GetMessageIndexRoot(ctx)
+		if rootErr != nil {
+			err = rootErr
+		} else if localRoot != nil {
+			remaining := reverseSyncPushLimit
+			err = recursiveSyncWithLimit(ctx, w.configAtUnix, normalizedPrefix, localRoot, &source{Source: w, rating: ratingDefault}, s, &remaining)
+		}
+	}
+	if err != nil || root != nil || s.Flags().Has(model.SyncSourceFlagWritable) {
+		result = syncMetricResult(err)
+	}
+	return err
 }
 
 func (w *syncWorker) ID() string {
@@ -370,11 +382,11 @@ func (w *syncWorker) DiscoverPeers(context.Context) ([]string, error) {
 	return nil, nil
 }
 
-func recursiveSync(ctx context.Context, runtimeConfig proto.ConfigRuntime, prefix string, node *proto.MessageIndexNode, from, to *source) error {
-	return recursiveSyncWithLimit(ctx, runtimeConfig, prefix, node, from, to, nil)
+func recursiveSync(ctx context.Context, configAtUnix func(int64) (proto.ConfigRuntime, error), prefix string, node *proto.MessageIndexNode, from, to *source) error {
+	return recursiveSyncWithLimit(ctx, configAtUnix, prefix, node, from, to, nil)
 }
 
-func recursiveSyncWithLimit(ctx context.Context, runtimeConfig proto.ConfigRuntime, prefix string, node *proto.MessageIndexNode, from, to *source, remaining *int) error {
+func recursiveSyncWithLimit(ctx context.Context, configAtUnix func(int64) (proto.ConfigRuntime, error), prefix string, node *proto.MessageIndexNode, from, to *source, remaining *int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -407,7 +419,7 @@ func recursiveSyncWithLimit(ctx context.Context, runtimeConfig proto.ConfigRunti
 		if remaining != nil {
 			*remaining = *remaining - 1
 		}
-		return importLeaf(ctx, runtimeConfig, *node.Leaf, from, to)
+		return importLeaf(ctx, configAtUnix, *node.Leaf, from, to)
 	}
 	//it's a branch because node.Leaf is nil and Validation guarantees that node.Branch is not nil
 
@@ -447,7 +459,7 @@ func recursiveSyncWithLimit(ctx context.Context, runtimeConfig proto.ConfigRunti
 			syncSourceNodesMetric.WithLabelValues(from.ID(), "branch", "missing_node").Inc()
 			return fmt.Errorf("sync source %s returned nil message index node %s", from.ID(), node.Branch.ChildrenIDs[nibbleIndex].Hex())
 		}
-		return recursiveSyncWithLimit(ctx, runtimeConfig, prefix, childNode, from, to, remaining)
+		return recursiveSyncWithLimit(ctx, configAtUnix, prefix, childNode, from, to, remaining)
 	}
 	if !strings.HasPrefix(node.Branch.Prefix, prefix) {
 		from.decreaseRatingMul(ratingReceivedSomethingStrange)
@@ -472,7 +484,7 @@ func recursiveSyncWithLimit(ctx context.Context, runtimeConfig proto.ConfigRunti
 			syncSourceNodesMetric.WithLabelValues(from.ID(), "branch", "missing_node").Inc()
 			return fmt.Errorf("sync source %s returned nil message index node %s", from.ID(), childID.Hex())
 		}
-		if err := recursiveSyncWithLimit(ctx, runtimeConfig, prefix, childNode, from, to, remaining); err != nil {
+		if err := recursiveSyncWithLimit(ctx, configAtUnix, prefix, childNode, from, to, remaining); err != nil {
 			return err
 		}
 		if remaining != nil && *remaining <= 0 {
@@ -483,7 +495,7 @@ func recursiveSyncWithLimit(ctx context.Context, runtimeConfig proto.ConfigRunti
 	return nil
 }
 
-func importLeaf(ctx context.Context, runtimeConfig proto.ConfigRuntime, leaf proto.MessageIndexLeaf, from, to *source) error {
+func importLeaf(ctx context.Context, configAtUnix func(int64) (proto.ConfigRuntime, error), leaf proto.MessageIndexLeaf, from, to *source) error {
 	startedAt := time.Now()
 	result := "error"
 	defer func() {
@@ -513,7 +525,22 @@ func importLeaf(ctx context.Context, runtimeConfig proto.ConfigRuntime, leaf pro
 		result = "id_mismatch"
 		return fmt.Errorf("sync source %s returned sync blob %s, want %s", from.ID(), blob.ID.Hex(), leaf.SyncBlobID.Hex())
 	}
-	blobID, encrypted, err := proto.ParseAndValidateBlob(blob.Payload, runtimeConfig)
+	encryptedPrecheck, err := proto.ParseBlob(blob.Payload)
+	if err != nil {
+		syncSourceBlobsMetric.WithLabelValues(from.ID(), "invalid").Add(1)
+		return fmt.Errorf("parse imported sync blob %s: %w", leaf.SyncBlobID.Hex(), err)
+	}
+	configTime, err := proto.BlobCreatedAtUnix(encryptedPrecheck)
+	if err != nil {
+		syncSourceBlobsMetric.WithLabelValues(from.ID(), "invalid").Add(1)
+		return fmt.Errorf("resolve imported sync blob config time %s: %w", leaf.SyncBlobID.Hex(), err)
+	}
+	activeConfig, err := configAtUnix(int64(configTime))
+	if err != nil {
+		syncSourceBlobsMetric.WithLabelValues(from.ID(), "invalid").Add(1)
+		return fmt.Errorf("resolve imported sync blob config %s: %w", leaf.SyncBlobID.Hex(), err)
+	}
+	blobID, encrypted, err := proto.ParseAndValidateBlobAtUnix(blob.Payload, activeConfig, configTime)
 	if err != nil {
 
 		syncSourceBlobsMetric.WithLabelValues(from.ID(), "invalid").Add(1)

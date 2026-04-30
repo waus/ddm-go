@@ -81,8 +81,12 @@ func TestSyncSourceP2PRoundTrip(t *testing.T) {
 	if len(configs) != 1 {
 		t.Fatalf("configs len = %d, want 1", len(configs))
 	}
-	if configs[0].Version != 1 {
-		t.Fatalf("config version = %d, want 1", configs[0].Version)
+	version, err := configs[0].Version()
+	if err != nil {
+		t.Fatalf("parse config version: %v", err)
+	}
+	if version != 1 {
+		t.Fatalf("config version = %d, want 1", version)
 	}
 
 	blobs, err := client.GetSyncBlobs(context.Background(), []proto.SyncBlobID{blobID, {0xff}})
@@ -424,13 +428,14 @@ type testSyncSource struct {
 }
 
 func newTestSyncSource() *testSyncSource {
+	configRecord, err := proto.BuildConfigRecord(1, []byte{0x07})
+	if err != nil {
+		panic(err)
+	}
 	return &testSyncSource{
-		configs: []proto.ConfigRecord{{
-			Version: 1,
-			Payload: []byte("config payload"),
-		}},
-		blobs: make(map[proto.SyncBlobID][]byte),
-		nodes: make(map[proto.MessageIndexNodeID]proto.MessageIndexNode),
+		configs: []proto.ConfigRecord{configRecord},
+		blobs:   make(map[proto.SyncBlobID][]byte),
+		nodes:   make(map[proto.MessageIndexNodeID]proto.MessageIndexNode),
 	}
 }
 
@@ -446,10 +451,7 @@ func (s *testSyncSource) GetConfigs(context.Context) ([]proto.ConfigRecord, erro
 	}
 	out := make([]proto.ConfigRecord, 0, len(s.configs))
 	for _, config := range s.configs {
-		out = append(out, proto.ConfigRecord{
-			Version: config.Version,
-			Payload: append([]byte(nil), config.Payload...),
-		})
+		out = append(out, config.Clone())
 	}
 	return out, nil
 }

@@ -24,6 +24,7 @@ func newAppModel(workdir string, ctx context.Context, service *svc.App) appModel
 	accountInput.Focus()
 
 	compose := newComposeForm(nil, "")
+	contacts := newContactsForm(nil, "")
 	return appModel{
 		workdir:    workdir,
 		ctx:        ctx,
@@ -32,10 +33,50 @@ func newAppModel(workdir string, ctx context.Context, service *svc.App) appModel
 		tree:       []treeNode{{kind: treeNodeCreateAccount}},
 		newAccount: newAccountForm{input: accountInput},
 		compose:    compose,
+		contacts:   contacts,
 		status:     initialLoadStatus,
 		detail:     viewport.New(0, 0),
 		errMsg:     "",
 		metrics:    make(map[string]float64, len(tuiMetricSpecs)),
+	}
+}
+
+func loadContactsCmd(ctx context.Context, service *svc.App, form contactsForm) tea.Cmd {
+	return func() tea.Msg {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		account, ok := form.account()
+		if !ok {
+			return contactsLoadedMsg{}
+		}
+		contacts, err := service.ListContacts(ctx, account)
+		return contactsLoadedMsg{
+			accountAddress: account.Address,
+			contacts:       contacts,
+			err:            err,
+		}
+	}
+}
+
+func submitContactCmd(ctx context.Context, service *svc.App, form contactsForm) tea.Cmd {
+	return func() tea.Msg {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		account, ok := form.account()
+		if !ok {
+			return contactSubmittedMsg{err: fmt.Errorf("at least one local account is required")}
+		}
+		address, err := proto.ParseAddress(strings.TrimSpace(form.address.Value()))
+		if err != nil {
+			return contactSubmittedMsg{err: fmt.Errorf("parse contact address: %w", err)}
+		}
+		contact, err := service.AddContact(ctx, account, strings.TrimSpace(form.name.Value()), address)
+		if err != nil {
+			return contactSubmittedMsg{err: err}
+		}
+		return contactSubmittedMsg{contact: contact}
 	}
 }
 
@@ -107,6 +148,12 @@ func loadSnapshotCmd(ctx context.Context, service *svc.App, selectionKey string,
 		if selectedAccount == nil {
 			return msg
 		}
+		contacts, err := service.ListContacts(ctx, *selectedAccount)
+		if err != nil {
+			msg.err = err
+			return msg
+		}
+		msg.contacts = contacts
 		if mailbox == "" {
 			overview, err := service.GetAccountOverview(ctx, *selectedAccount)
 			msg.overview = &overview
@@ -255,6 +302,25 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.errMsg = ""
 		m.status = fmt.Sprintf("Queued message %s.", formatMessageIDAsUUID(msg.messageID))
 		return m, m.refreshCmd()
+	case contactsLoadedMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.status = "Loading contacts failed."
+			return m, nil
+		}
+		m.contacts.setContacts(msg.contacts)
+		return m, nil
+	case contactSubmittedMsg:
+		if msg.err != nil {
+			m.errMsg = msg.err.Error()
+			m.status = "Contact save failed."
+			return m, nil
+		}
+		m.contacts.name.SetValue("")
+		m.contacts.address.SetValue("")
+		m.errMsg = ""
+		m.status = "Contact saved."
+		return m, loadContactsCmd(m.ctx, m.service, m.contacts)
 	case tea.KeyMsg:
 		if m.modal != modalNone {
 			return m.updateModal(msg)
@@ -304,6 +370,14 @@ func (m appModel) updateMain(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.openComposeModal()
 		return m, nil
+	case "b":
+		if len(m.accounts) == 0 {
+			m.errMsg = "Create an account before opening contacts."
+			m.status = "No local accounts available."
+			return m, nil
+		}
+		m.openContactsModal()
+		return m, loadContactsCmd(m.ctx, m.service, m.contacts)
 	}
 	if m.metricsScreen {
 		return m, nil
@@ -440,6 +514,45 @@ func (m appModel) updateModal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		default:
 			return m, nil
 		}
+	case modalContacts:
+		switch msg.String() {
+		case "esc":
+			m.modal = modalNone
+			m.errMsg = ""
+			return m, m.syncReadTracking()
+		case "enter", "ctrl+s":
+			m.status = "Saving contact."
+			m.errMsg = ""
+			return m, submitContactCmd(m.ctx, m.service, m.contacts)
+		case "tab":
+			m.contacts.advanceFocus(1)
+			return m, nil
+		case "shift+tab":
+			m.contacts.advanceFocus(-1)
+			return m, nil
+		case "left", "h":
+			if m.contacts.focus == contactsFieldAccount {
+				m.contacts.moveAccount(-1)
+				return m, loadContactsCmd(m.ctx, m.service, m.contacts)
+			}
+		case "right", "l":
+			if m.contacts.focus == contactsFieldAccount {
+				m.contacts.moveAccount(1)
+				return m, loadContactsCmd(m.ctx, m.service, m.contacts)
+			}
+		}
+		switch m.contacts.focus {
+		case contactsFieldName:
+			var cmd tea.Cmd
+			m.contacts.name, cmd = m.contacts.name.Update(msg)
+			return m, cmd
+		case contactsFieldAddress:
+			var cmd tea.Cmd
+			m.contacts.address, cmd = m.contacts.address.Update(msg)
+			return m, cmd
+		default:
+			return m, nil
+		}
 	}
 	return m, nil
 }
@@ -458,6 +571,7 @@ func (m *appModel) applySnapshot(msg refreshMsg) {
 		m.overview = nil
 	}
 	m.messages = append([]model.Message(nil), msg.messages...)
+	m.messageContacts = append([]model.Contact(nil), msg.contacts...)
 	m.runtime = msg.runtime
 	m.applyMetrics(msg.metricsAt, msg.metricsValues, msg.metricsErr)
 	m.messageIndex = indexMessageByID(m.messages, msg.selectedMessageID)
@@ -595,4 +709,12 @@ func (m *appModel) openComposeModal() {
 	m.compose.setDimensions(min(72, max(36, m.width-12)))
 	m.errMsg = ""
 	m.status = "Fill the fields and press Ctrl+S to queue the message."
+}
+
+func (m *appModel) openContactsModal() {
+	m.modal = modalContacts
+	m.clearReadTracking()
+	m.contacts = newContactsForm(m.accounts, m.selectedAccountAddress())
+	m.errMsg = ""
+	m.status = "Manage contacts. Press Ctrl+S or Enter to save."
 }

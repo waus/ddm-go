@@ -172,11 +172,12 @@ func (c *P2PClient) GetConfigs(ctx context.Context) ([]proto.ConfigRecord, error
 		return nil, err
 	}
 	configs := make([]proto.ConfigRecord, 0, len(response.Configs))
-	for _, config := range response.Configs {
-		configs = append(configs, proto.ConfigRecord{
-			Version: config.Version,
-			Payload: append([]byte(nil), config.Payload...),
-		})
+	for _, blob := range response.Configs {
+		record, err := proto.ParseConfigRecord(blob)
+		if err != nil {
+			return nil, fmt.Errorf("%w: parse config record: %v", proto.ErrSyncSourceInvalidResponse, err)
+		}
+		configs = append(configs, record)
 	}
 	return configs, nil
 }

@@ -4,12 +4,16 @@ import (
 	"fmt"
 	"math/big"
 	"time"
+
+	"github.com/fxamacker/cbor/v2"
 )
 
 // ConfigRecord is a serialized signed config record.
-type ConfigRecord struct {
-	Version uint8  `json:"version"`
-	Payload []byte `json:"payload"`
+type ConfigRecord []byte
+
+type configRecordParts struct {
+	Version uint8
+	Payload []byte
 }
 
 type configV1CoreCBOR struct {
@@ -47,10 +51,49 @@ type ConfigRuntime struct {
 
 // Clone returns a deep copy of the record.
 func (r ConfigRecord) Clone() ConfigRecord {
-	return ConfigRecord{
-		Version: r.Version,
-		Payload: append([]byte(nil), r.Payload...),
+	return ConfigRecord(append([]byte(nil), r...))
+}
+
+func (r ConfigRecord) Bytes() []byte {
+	return append([]byte(nil), r...)
+}
+
+func (r ConfigRecord) MarshalBinary() ([]byte, error) {
+	if len(r) == 0 {
+		return nil, errConfigRecordEmpty
 	}
+	return r.Bytes(), nil
+}
+
+func (r ConfigRecord) Version() (uint8, error) {
+	decoded, err := parseConfigRecordCBOR(r)
+	if err != nil {
+		return 0, err
+	}
+	return decoded.Version, nil
+}
+
+func (r ConfigRecord) Payload() ([]byte, error) {
+	decoded, err := parseConfigRecordCBOR(r)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), decoded.Payload...), nil
+}
+
+func BuildConfigRecord(version uint8, payload []byte) (ConfigRecord, error) {
+	blob, err := marshalDeterministicCBOR([]any{version, cbor.RawMessage(append([]byte(nil), payload...))})
+	if err != nil {
+		return ConfigRecord{}, err
+	}
+	return ConfigRecord(blob), nil
+}
+
+func ParseConfigRecord(blob []byte) (ConfigRecord, error) {
+	if _, err := parseConfigRecordCBOR(blob); err != nil {
+		return ConfigRecord{}, err
+	}
+	return ConfigRecord(append([]byte(nil), blob...)), nil
 }
 
 func normalizeConfigV1Core(core ConfigV1Core) ConfigV1Core {
@@ -132,6 +175,31 @@ func ParseConfigV1Payload(payload []byte) (ConfigV1Payload, error) {
 		return ConfigV1Payload{}, errPowScaleDivisorZero
 	}
 	return out, nil
+}
+
+func parseConfigRecordCBOR(blob []byte) (configRecordParts, error) {
+	if err := ensureMaxSize(blob, maxConfigPayloadBytes, "config record"); err != nil {
+		return configRecordParts{}, err
+	}
+	var decoded []cbor.RawMessage
+	if err := unmarshalDeterministicCBOR(blob, &decoded); err != nil {
+		return configRecordParts{}, err
+	}
+	if len(decoded) != 2 {
+		return configRecordParts{}, fmt.Errorf("config record must contain 2 elements, got %d", len(decoded))
+	}
+	var version uint8
+	if err := unmarshalDeterministicCBOR(decoded[0], &version); err != nil {
+		return configRecordParts{}, fmt.Errorf("decode config record version: %w", err)
+	}
+	payload := decoded[1]
+	if len(payload) == 0 {
+		return configRecordParts{}, errConfigPayloadEmpty
+	}
+	return configRecordParts{
+		Version: version,
+		Payload: append([]byte(nil), payload...),
+	}, nil
 }
 
 func BuildConfigV1Payload(core ConfigV1Core, privateKey []byte) (ConfigV1Payload, error) {

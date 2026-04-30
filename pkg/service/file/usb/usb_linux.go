@@ -3,5 +3,5 @@ package usb
 import "context"
 
 func FindExternalStorageFiles(ctx context.Context) []string {
-	return findSyncFilesInChildDirs(ctx, []string{"/media"})
+	return findSyncFilesInGrandchildDirs(ctx, []string{"/media", "/run/media"})
 }

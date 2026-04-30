@@ -1,40 +1,21 @@
 package service
 
 import (
-	"context"
-	"fmt"
-	"time"
-
-	configpkg "github.com/waus/ddm-go/pkg/config"
-	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/proto"
 )
 
-func (a *App) loadActiveConfigCore(ctx context.Context, now time.Time) (proto.ConfigV1Core, error) {
-	record, err := a.storage.GetActiveConfigRecord(ctx, now.UTC())
+func (a *App) validateSyncBlob(blobPayload []byte) (proto.SyncBlobID, proto.EncryptedMessage, error) {
+	encrypted, err := proto.ParseBlob(blobPayload)
 	if err != nil {
-		return proto.ConfigV1Core{}, err
+		return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
 	}
-	if record == nil {
-		return proto.ConfigV1Core{}, fmt.Errorf("active config record not found in storage")
-	}
-	active, err := configpkg.ResolveRuntime(toConfigRecord(record.Record))
+	configTime, err := proto.BlobCreatedAtUnix(encrypted)
 	if err != nil {
-		return proto.ConfigV1Core{}, fmt.Errorf("resolve active config seqno %d: %w", record.SeqNo, err)
+		return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
 	}
-	return active.ConfigV1Core, nil
-}
-
-func (a *App) currentSyncRuntime() proto.ConfigRuntime {
-	return proto.ConfigRuntime{
-		Version:      configpkg.RecordVersionV1,
-		ConfigV1Core: a.activeConfig,
+	config, err := a.configs.ConfigAtUnix(int64(configTime))
+	if err != nil {
+		return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
 	}
-}
-
-func toConfigRecord(record model.ConfigRecord) proto.ConfigRecord {
-	return proto.ConfigRecord{
-		Version: record.Version,
-		Payload: append([]byte(nil), record.Payload...),
-	}
+	return proto.ParseAndValidateBlobAtUnix(blobPayload, config, configTime)
 }

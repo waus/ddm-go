@@ -15,12 +15,6 @@ type Storage struct {
 
 type rowScanFunc func(dest ...any) error
 
-type tableSchema struct {
-	name            string
-	createStatement string
-	indexStatements []string
-}
-
 type OutdatedSchemaError struct {
 	Table  string
 	Column string
@@ -40,11 +34,7 @@ func OpenStorage(dbPath string) (*Storage, error) {
 	db.SetConnMaxLifetime(0)
 
 	s := &Storage{db: db}
-	if err := s.initSchema(context.Background()); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := s.ensureDefaultConfigRecord(context.Background()); err != nil {
+	if err := s.migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -60,20 +50,6 @@ func (s *Storage) Close() error {
 		return nil
 	}
 	return s.db.Close()
-}
-
-func (s *Storage) initSchema(ctx context.Context) error {
-	for _, schema := range storageSchema {
-		if _, err := s.db.ExecContext(ctx, schema.createStatement); err != nil {
-			return fmt.Errorf("apply schema: %w", err)
-		}
-		for _, idxStmt := range schema.indexStatements {
-			if _, err := s.db.ExecContext(ctx, idxStmt); err != nil {
-				return fmt.Errorf("apply schema: %w", err)
-			}
-		}
-	}
-	return nil
 }
 
 func parseStoredTime(raw string, label string) (time.Time, error) {

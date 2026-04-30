@@ -30,6 +30,7 @@ func run(args []string) error {
 	httpAddr := fs.String("http-addr", httpcfg.DefaultListenAddr, "HTTP listen address used with -http")
 	p2pAddr := fs.String("p2p-addr", p2pserver.DefaultListenAddr, "libp2p listen multiaddr (comma-separated)")
 	p2pPublicRelay := fs.Bool("p2p-public-relay", false, "Enable resource-limited public libp2p relay service (exposes this node to third-party relay traffic)")
+	noiseGenerator := fs.Bool("noise-generator", false, "Publish random background sync blobs")
 	upstreams := fs.String("upstreams", "", "Comma-separated list of upstream sync sources (http(s) URL, file:// SQLite URL, or libp2p multiaddr)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -58,6 +59,7 @@ func run(args []string) error {
 			HTTPAddr:       *httpAddr,
 			P2PAddr:        *p2pAddr,
 			P2PPublicRelay: *p2pPublicRelay,
+			NoiseGenerator: *noiseGenerator,
 			Upstreams:      flagutil.ParseCommaSeparated(*upstreams),
 		})
 	}()

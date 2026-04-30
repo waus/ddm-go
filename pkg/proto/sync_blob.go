@@ -30,15 +30,35 @@ func ParseAndValidateBlob(blobPayload []byte, currentConfig ConfigRuntime) (Sync
 }
 
 func MustParseBlob(blobPayload []byte) EncryptedMessage {
-	powEnvelope, err := (PowEnvelope{}).FromBytes(blobPayload)
-	if err != nil {
-		panic(err)
-	}
-	encrypted, err := (EncryptedMessage{}).FromBytes(powEnvelope.Object)
+	encrypted, err := ParseBlob(blobPayload)
 	if err != nil {
 		panic(err)
 	}
 	return encrypted
+}
+
+func ParseAndValidateBlobAtUnix(blobPayload []byte, currentConfig ConfigRuntime, currentTime uint32) (SyncBlobID, EncryptedMessage, error) {
+	return parseAndValidateBlobAt(blobPayload, currentConfig, currentTime, func(modulus [PowModulusSize]byte, input []byte, difficulty uint64, y [PowProofComponentSize]byte, pi [PowProofComponentSize]byte) (bool, error) {
+		return pow.Verify(modulus, input, difficulty, y, pi)
+	})
+}
+
+func ParseBlob(blobPayload []byte) (EncryptedMessage, error) {
+	powEnvelope, err := (PowEnvelope{}).FromBytes(blobPayload)
+	if err != nil {
+		return EncryptedMessage{}, err
+	}
+	return (EncryptedMessage{}).FromBytes(powEnvelope.Object)
+}
+
+func BlobCreatedAtUnix(encrypted EncryptedMessage) (uint32, error) {
+	if encrypted.TTL == 0 {
+		return 0, fmt.Errorf("encrypted ttl must be positive")
+	}
+	if encrypted.ExpiresTime < encrypted.TTL {
+		return 0, fmt.Errorf("encrypted expires_time is before ttl lifetime")
+	}
+	return encrypted.ExpiresTime - encrypted.TTL, nil
 }
 
 func parseAndValidateBlobAt(

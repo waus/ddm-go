@@ -14,6 +14,7 @@ type Options struct {
 	P2PAddr        string
 	P2PPublicRelay bool
 	Upstreams      []string
+	NoiseGenerator bool
 }
 
 func RunDaemon(ctx context.Context, service *svc.App, options Options) error {
@@ -33,6 +34,9 @@ func RunDaemon(ctx context.Context, service *svc.App, options Options) error {
 			slog.Error("failed to add sync source", "error", err)
 			return err
 		}
+	}
+	if options.NoiseGenerator {
+		service.StartNoiseGenerator(daemonCtx)
 	}
 
 	<-daemonCtx.Done()

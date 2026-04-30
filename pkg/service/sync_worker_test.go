@@ -2,10 +2,12 @@ package service
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"testing"
 	"time"
 
+	configpkg "github.com/waus/ddm-go/pkg/config"
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/proto"
 
@@ -20,9 +22,12 @@ type recursiveSyncTestSource struct {
 	root        proto.MessageIndexNode
 	nodes       map[proto.MessageIndexNodeID]proto.MessageIndexNode
 	blobs       map[proto.SyncBlobID]model.SyncBlob
+	configs     []proto.ConfigRecord
+	configErr   error
 	rootErr     error
 	nodeErr     error
 	blobErr     error
+	rootLookups int
 	nodeLookups []proto.MessageIndexNodeID
 	blobLookups []proto.SyncBlobID
 	pushed      []proto.SyncBlobID
@@ -44,7 +49,14 @@ func (s *recursiveSyncTestSource) DiscoverPeers(context.Context) ([]string, erro
 }
 
 func (s *recursiveSyncTestSource) GetConfigs(context.Context) ([]proto.ConfigRecord, error) {
-	return nil, nil
+	if s.configErr != nil {
+		return nil, s.configErr
+	}
+	out := make([]proto.ConfigRecord, 0, len(s.configs))
+	for _, config := range s.configs {
+		out = append(out, config.Clone())
+	}
+	return out, nil
 }
 
 func (s *recursiveSyncTestSource) GetSyncBlobs(_ context.Context, ids []proto.SyncBlobID) ([]*proto.SyncBlob, error) {
@@ -71,6 +83,7 @@ func (s *recursiveSyncTestSource) Stop() {
 }
 
 func (s *recursiveSyncTestSource) GetMessageIndexRoot(context.Context) (*proto.MessageIndexNode, error) {
+	s.rootLookups++
 	if s.rootErr != nil {
 		return nil, s.rootErr
 	}
@@ -139,8 +152,8 @@ func TestRecursiveSyncImportsMissingLeavesAndSkipsKnownSubtrees(t *testing.T) {
 	importedBefore := metricValue(t, syncSourceBlobsMetric.WithLabelValues(testSource.id, "imported"))
 	receivedBefore := metricValue(t, syncSourceBlobsMetric.WithLabelValues(testSource.id, "received"))
 	ratingBefore := metricValue(t, syncSourceRatingMetric.WithLabelValues(testSource.id))
-	runtimeConfig := app.syncWorker.runtimeConfig()
-	if err := recursiveSync(ctx, runtimeConfig, "", &root, &source{Source: testSource}, &source{Source: app.syncWorker}); err != nil {
+	configAtUnix := app.syncWorker.configAtUnix
+	if err := recursiveSync(ctx, configAtUnix, "", &root, &source{Source: testSource}, &source{Source: app.syncWorker}); err != nil {
 		t.Fatalf("recursive sync: %v", err)
 	}
 
@@ -198,7 +211,7 @@ func TestImportLeafDoesNotPenalizeUnavailableSource(t *testing.T) {
 
 	err := importLeaf(
 		ctx,
-		app.syncWorker.runtimeConfig(),
+		app.syncWorker.configAtUnix,
 		proto.MessageIndexLeaf{
 			SyncBlobID: blob.BlobID,
 			TTL:        blob.ExpiresAt,
@@ -234,8 +247,8 @@ func TestRecursiveSyncRespectsStreamPrefix(t *testing.T) {
 			unwantedBlob.BlobID: unwantedBlob,
 		},
 	}
-	runtimeConfig := app.syncWorker.runtimeConfig()
-	if err := recursiveSync(ctx, runtimeConfig, wantedBlob.BlobID.Hex()[:8], &root, &source{Source: testSource}, &source{Source: app.syncWorker}); err != nil {
+	configAtUnix := app.syncWorker.configAtUnix
+	if err := recursiveSync(ctx, configAtUnix, wantedBlob.BlobID.Hex()[:8], &root, &source{Source: testSource}, &source{Source: app.syncWorker}); err != nil {
 		t.Fatalf("recursive sync with prefix: %v", err)
 	}
 
@@ -283,12 +296,12 @@ func TestImportLeafRollsBackBlobWhenCallbackFails(t *testing.T) {
 	app.syncWorker.onImportedBlob = func(context.Context, proto.EncryptedMessage) error {
 		return expectedErr
 	}
-	runtimeConfig := app.syncWorker.runtimeConfig()
+	configAtUnix := app.syncWorker.configAtUnix
 	leaf := proto.MessageIndexLeaf{
 		SyncBlobID: blob.BlobID,
 		TTL:        blob.ExpiresAt,
 	}
-	err := importLeaf(ctx, runtimeConfig, leaf, &source{Source: testSource, rating: 1}, &source{Source: app.syncWorker})
+	err := importLeaf(ctx, configAtUnix, leaf, &source{Source: testSource, rating: 1}, &source{Source: app.syncWorker})
 	if err == nil {
 		t.Fatal("expected callback error")
 	}
@@ -441,6 +454,85 @@ func TestSyncPushesLocalRootBackToWritableSourceWithNilRoot(t *testing.T) {
 
 	if len(testSource.pushed) != 1 || testSource.pushed[0] != localBlob.BlobID {
 		t.Fatalf("pushed blobs = %v, want only %s", testSource.pushed, localBlob.BlobID.Hex())
+	}
+}
+
+func TestSyncImportsSourceConfigsBeforeTreeSync(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	app := newTestService(t)
+	defer func() { _ = app.Close() }()
+
+	privateKey, err := hex.DecodeString(testAdminPrivateKeyHex)
+	if err != nil {
+		t.Fatalf("decode test admin private key: %v", err)
+	}
+	defaultCore := mustDefaultConfigCore(t)
+	currentRecords := app.configs.Records()
+	if len(currentRecords) == 0 {
+		t.Fatal("expected existing config records")
+	}
+	latestConfig, err := configpkg.ParseRecord(currentRecords[len(currentRecords)-1])
+	if err != nil {
+		t.Fatalf("parse latest config: %v", err)
+	}
+	activeFrom := time.Now().UTC().Add(time.Hour)
+	if !latestConfig.ActiveFrom.Before(activeFrom) {
+		activeFrom = latestConfig.ActiveFrom.Add(time.Hour)
+	}
+	remoteRecord, err := buildSignedV1RecordForTest(proto.ConfigV1Core{
+		SeqNo:           latestConfig.SeqNo + 1,
+		ActiveFrom:      activeFrom,
+		PowBaseTarget:   defaultCore.PowBaseTarget,
+		PowScaleDivisor: defaultCore.PowScaleDivisor,
+		PowModulus:      defaultCore.PowModulus,
+	}, privateKey)
+	if err != nil {
+		t.Fatalf("build remote config: %v", err)
+	}
+	testSource := &recursiveSyncTestSource{
+		id:      t.Name(),
+		configs: []proto.ConfigRecord{remoteRecord},
+		nilRoot: true,
+	}
+
+	if err := app.syncWorker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault}); err != nil {
+		t.Fatalf("sync source: %v", err)
+	}
+
+	records := app.configs.Records()
+	if len(records) == 0 {
+		t.Fatal("expected local config records")
+	}
+	lastConfig, err := configpkg.ParseRecord(records[len(records)-1])
+	if err != nil {
+		t.Fatalf("parse last config: %v", err)
+	}
+	if lastConfig.SeqNo != latestConfig.SeqNo+1 {
+		t.Fatalf("last config seqno = %d, want %d", lastConfig.SeqNo, latestConfig.SeqNo+1)
+	}
+}
+
+func TestSyncStopsBeforeTreeSyncWhenSourceConfigsFail(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	app := newTestService(t)
+	defer func() { _ = app.Close() }()
+
+	wantErr := errors.New("configs failed")
+	testSource := &recursiveSyncTestSource{
+		id:        t.Name(),
+		configErr: wantErr,
+	}
+
+	err := app.syncWorker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("sync error = %v, want %v", err, wantErr)
+	}
+	if testSource.rootLookups != 0 {
+		t.Fatalf("root lookups = %d, want 0", testSource.rootLookups)
 	}
 }
 

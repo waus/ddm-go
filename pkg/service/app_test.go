@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -219,8 +220,7 @@ func TestSendProducesBlobAcceptedByParser(t *testing.T) {
 		t.Fatalf("expected 1 sync blob, got %d", len(blobs))
 	}
 
-	active := alice.currentSyncRuntime()
-	blobID, encrypted, err := proto.ParseAndValidateBlob(blobs[0].Blob, active)
+	blobID, encrypted, err := alice.validateSyncBlob(blobs[0].Blob)
 	if err != nil {
 		t.Fatalf("parse and validate blob: %v", err)
 	}
@@ -241,6 +241,91 @@ func TestSendProducesBlobAcceptedByParser(t *testing.T) {
 	}
 	if len(decrypted.AckData) != 0 {
 		t.Fatalf("expected no ack data for recipient without ack policy, got %d bytes", len(decrypted.AckData))
+	}
+}
+
+func TestSendStoresDiscoveredContact(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	alice := newTestService(t)
+	defer func() { _ = alice.Close() }()
+	aliceAccount, err := alice.CreateAccount(ctx, "alice")
+	if err != nil {
+		t.Fatalf("alice init: %v", err)
+	}
+	bob := newTestService(t)
+	defer func() { _ = bob.Close() }()
+	bobAccount, err := bob.CreateAccount(ctx, "bob")
+	if err != nil {
+		t.Fatalf("bob init: %v", err)
+	}
+
+	recipient := mustParseRecipient(t, bobAccount.Address)
+	if _, err := alice.SendTextMessage(ctx, *aliceAccount, recipient, "hello bob", time.Hour); err != nil {
+		t.Fatalf("send plain: %v", err)
+	}
+
+	contacts, err := alice.ListContacts(ctx, *aliceAccount)
+	if err != nil {
+		t.Fatalf("list contacts: %v", err)
+	}
+	if len(contacts) != 1 {
+		t.Fatalf("expected 1 contact, got %d", len(contacts))
+	}
+	contact := contacts[0]
+	if contact.Address != bobAccount.Address {
+		t.Fatalf("contact address = %q, want %q", contact.Address, bobAccount.Address)
+	}
+	if contact.Account != aliceAccount.Address {
+		t.Fatalf("contact account = %q, want %q", contact.Account, aliceAccount.Address)
+	}
+	if contact.Approved {
+		t.Fatalf("discovered contact must not be approved")
+	}
+}
+
+func TestPublishEphemeralRandomMessageStoresOnlySyncBlob(t *testing.T) {
+	skipPowTestInShortMode(t)
+	t.Parallel()
+
+	ctx := context.Background()
+	service := newTestService(t)
+	defer func() { _ = service.Close() }()
+
+	blob, err := service.publishEphemeralRandomMessage(ctx, time.Hour, 8, 16)
+	if err != nil {
+		t.Fatalf("publish noise: %v", err)
+	}
+	if blob.Source != model.SyncBlobSourceLocal {
+		t.Fatalf("blob source = %q, want %q", blob.Source, model.SyncBlobSourceLocal)
+	}
+
+	stored, err := service.storage.GetSyncBlobByID(ctx, blob.BlobID)
+	if err != nil {
+		t.Fatalf("get stored blob: %v", err)
+	}
+	if stored == nil {
+		t.Fatal("expected stored sync blob")
+	}
+
+	parsedID, encrypted, err := service.validateSyncBlob(stored.Blob)
+	if err != nil {
+		t.Fatalf("parse and validate noise blob: %v", err)
+	}
+	if parsedID != blob.BlobID {
+		t.Fatalf("parsed blob id = %s, want %s", parsedID.Hex(), blob.BlobID.Hex())
+	}
+	if encrypted.StreamNumber == 0 {
+		t.Fatal("expected non-zero noise stream id")
+	}
+
+	messages, err := service.storage.ListMessages(ctx)
+	if err != nil {
+		t.Fatalf("list messages: %v", err)
+	}
+	if len(messages) != 0 {
+		t.Fatalf("expected no local message records for noise, got %d", len(messages))
 	}
 }
 
@@ -600,32 +685,47 @@ func newTestServiceWithWorkdir(t *testing.T, workdir string) *App {
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
-	payload := mustBuildSignedTestConfigPayload(t, 999, testPowScaleDivisor(t))
-	record := model.StoredConfigRecord{
-		SeqNo:      999,
-		ActiveFrom: time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC),
-		Record: model.ConfigRecord{
-			Version: configpkg.RecordVersionV1,
-			Payload: payload,
-		},
-	}
-	if err := configpkg.ValidateRecord(proto.ConfigRecord{
-		Version: record.Record.Version,
-		Payload: record.Record.Payload,
-	}); err != nil {
+	blob := mustBuildSignedTestConfigRecordBlob(t, 999, testPowScaleDivisor(t))
+	record := proto.ConfigRecord(blob)
+	if _, err := configpkg.ParseRecord(record); err != nil {
 		t.Fatalf("validate test config record: %v", err)
-	}
-	if err := svc.storage.UpsertConfigRecord(context.Background(), record); err != nil {
-		t.Fatalf("upsert test config record: %v", err)
 	}
 	if err := svc.Close(); err != nil {
 		t.Fatalf("close service before restart: %v", err)
 	}
+	insertTestConfigRecord(t, workdir, record)
 	svc, err = NewApp(workdir)
 	if err != nil {
 		t.Fatalf("new service after config upsert: %v", err)
 	}
 	return svc
+}
+
+func insertTestConfigRecord(t *testing.T, workdir string, record proto.ConfigRecord) {
+	t.Helper()
+
+	config, err := configpkg.ParseRecord(record)
+	if err != nil {
+		t.Fatalf("parse test config record: %v", err)
+	}
+	dbConn, err := sql.Open("sqlite", filepath.Join(workdir, db.FileName))
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	defer func() { _ = dbConn.Close() }()
+
+	_, err = dbConn.Exec(
+		`INSERT INTO config(seqno, payload, created_at)
+		VALUES(?, ?, ?)
+		ON CONFLICT(seqno) DO UPDATE SET
+			payload = excluded.payload;`,
+		int64(config.SeqNo),
+		record.Bytes(),
+		time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		t.Fatalf("insert test config record: %v", err)
+	}
 }
 
 func createTestAccountWithPolicy(
@@ -655,7 +755,7 @@ func createTestAccountWithPolicy(
 	})
 }
 
-func mustBuildSignedTestConfigPayload(t *testing.T, seqNo uint64, scaleDivisor uint64) []byte {
+func mustBuildSignedTestConfigRecordBlob(t *testing.T, seqNo uint64, scaleDivisor uint64) []byte {
 	t.Helper()
 
 	privateKey, err := hex.DecodeString(testAdminPrivateKeyHex)
@@ -673,7 +773,7 @@ func mustBuildSignedTestConfigPayload(t *testing.T, seqNo uint64, scaleDivisor u
 	if err != nil {
 		t.Fatalf("build signed test config: %v", err)
 	}
-	return append([]byte(nil), record.Payload...)
+	return record.Bytes()
 }
 
 func mustDefaultConfigCore(t *testing.T) proto.ConfigV1Core {
@@ -703,10 +803,7 @@ func buildSignedV1RecordForTest(core proto.ConfigV1Core, privateKey []byte) (pro
 	if err != nil {
 		return proto.ConfigRecord{}, err
 	}
-	return proto.ConfigRecord{
-		Version: configpkg.RecordVersionV1,
-		Payload: payloadBytes,
-	}, nil
+	return proto.BuildConfigRecord(configpkg.RecordVersionV1, payloadBytes)
 }
 
 func parseTestPowModulusHex(value string) ([proto.PowModulusSize]byte, error) {
@@ -1042,11 +1139,11 @@ func TestSyncSourceWorkerImportsLocalInboxMessageFromFreshBlob(t *testing.T) {
 		SyncBlobID: remoteBlobs[0].BlobID,
 		TTL:        remoteBlobs[0].ExpiresAt,
 	}
-	runtimeConfig := bob.syncWorker.runtimeConfig()
-	if err := importLeaf(ctx, runtimeConfig, leaf, &source{Source: testSource, rating: 1}, &source{Source: bob.syncWorker}); err != nil {
+	configAtUnix := bob.syncWorker.configAtUnix
+	if err := importLeaf(ctx, configAtUnix, leaf, &source{Source: testSource, rating: 1}, &source{Source: bob.syncWorker}); err != nil {
 		t.Fatalf("import leaf: %v", err)
 	}
-	if err = importLeaf(ctx, runtimeConfig, leaf, &source{Source: testSource, rating: 1}, &source{Source: bob.syncWorker}); err != nil {
+	if err = importLeaf(ctx, configAtUnix, leaf, &source{Source: testSource, rating: 1}, &source{Source: bob.syncWorker}); err != nil {
 		t.Fatalf("re-import leaf: %v", err)
 	}
 
@@ -1102,7 +1199,7 @@ func TestSyncSourceWorkerImportsLocalInboxMessageFromFreshBlob(t *testing.T) {
 		SyncBlobID: ackBlobs[0].BlobID,
 		TTL:        ackBlobs[0].ExpiresAt,
 	}
-	if err := importLeaf(ctx, alice.syncWorker.runtimeConfig(), ackLeaf, &source{Source: ackSource, rating: 1}, &source{Source: alice.syncWorker}); err != nil {
+	if err := importLeaf(ctx, alice.syncWorker.configAtUnix, ackLeaf, &source{Source: ackSource, rating: 1}, &source{Source: alice.syncWorker}); err != nil {
 		t.Fatalf("import ack leaf: %v", err)
 	}
 	acked, err := alice.storage.GetMessageByID(ctx, message.ID)

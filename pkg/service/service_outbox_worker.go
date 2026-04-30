@@ -60,6 +60,29 @@ func (a *App) runReliableDeliveryRetryWorker(ctx context.Context) {
 	}
 }
 
+func (a *App) StartNoiseGenerator(ctx context.Context) {
+	go a.runNoiseGeneratorWorker(ctx)
+}
+
+func (a *App) runNoiseGeneratorWorker(ctx context.Context) {
+	logger := slog.With("component", "noise_generator")
+	logger.Info("noise_generator started", "interval", noiseGeneratorInterval)
+	defer logger.Info("noise_generator stopped")
+
+	ticker := time.NewTicker(noiseGeneratorInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := a.PublishEphemeralRandomMessage(ctx); err != nil {
+				logger.Error("noise blob publish failed", "error", err)
+			}
+		}
+	}
+}
+
 func (a *App) retryExpiredReliableDelivery(ctx context.Context, now time.Time, logger *slog.Logger) {
 	messages, err := a.storage.ListExpiredReliablePowSyncedMessages(ctx, now)
 	if err != nil {

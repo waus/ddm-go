@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/big"
 	"strings"
 	"time"
 
@@ -116,6 +117,9 @@ func (a *App) sendMessage(
 	if err := a.storage.InsertMessage(ctx, localMessage); err != nil {
 		return nil, err
 	}
+	if err := a.ensureDiscoveredContact(ctx, localSender.Address, recipientAddress); err != nil {
+		return nil, err
+	}
 	a.outboxQueue <- localMessage.ID
 	return &localMessage, nil
 }
@@ -139,6 +143,9 @@ func (a *App) retryReliableDeliveryMessage(ctx context.Context, message model.Me
 }
 
 func (a *App) publishStoredMessage(ctx context.Context, message model.Message, finalState string) error {
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
+
 	senderAddress, err := proto.ParseAddress(message.SenderAddress)
 	if err != nil {
 		return fmt.Errorf("parse sender address for message %s: %w", message.ID, err)
@@ -232,13 +239,137 @@ func (a *App) publishStoredMessage(ctx context.Context, message model.Message, f
 		"pow_raw_score",
 		messageBlob.RawScore,
 		"pow_scale_divisor",
-		a.activeConfig.PowScaleDivisor,
+		messageBlob.ScaleDivisor,
 		"pow_difficulty",
 		messageBlob.Difficulty,
 		"pow_elapsed_ms",
 		messageBlob.Elapsed.Milliseconds(),
 	)
 	return nil
+}
+
+// PublishEphemeralRandomMessage creates and stores a local random sync blob without creating a message record.
+func (a *App) PublishEphemeralRandomMessage(ctx context.Context) (*model.SyncBlob, error) {
+	return a.publishEphemeralRandomMessage(ctx, noiseGeneratorTTL, noiseGeneratorMinBytes, noiseGeneratorMaxBytes)
+}
+
+func (a *App) publishEphemeralRandomMessage(
+	ctx context.Context,
+	ttl time.Duration,
+	minPayloadBytes int,
+	maxPayloadBytes int,
+) (*model.SyncBlob, error) {
+	if ttl <= 0 {
+		return nil, fmt.Errorf("ttl must be positive")
+	}
+	if minPayloadBytes <= 0 {
+		return nil, fmt.Errorf("min payload bytes must be positive")
+	}
+	if maxPayloadBytes < minPayloadBytes {
+		return nil, fmt.Errorf("max payload bytes %d must be >= min payload bytes %d", maxPayloadBytes, minPayloadBytes)
+	}
+	if maxPayloadBytes > proto.MaxMessagePayloadBytes {
+		return nil, fmt.Errorf("max payload bytes %d exceeds limit %d", maxPayloadBytes, proto.MaxMessagePayloadBytes)
+	}
+
+	a.publishMu.Lock()
+	defer a.publishMu.Unlock()
+
+	createdAt := time.Now().UTC()
+	powTTL, expiresTTL := deriveJitteredTTLs(ttl)
+	powTTLSeconds := int64(powTTL / time.Second)
+	if powTTLSeconds <= 0 {
+		powTTLSeconds = 1
+	}
+	expiresAt := createdAt.Add(expiresTTL)
+
+	senderPublicKey, senderPrivateKey, err := encryption.NewAccountKeys()
+	if err != nil {
+		return nil, err
+	}
+	senderAddress, err := proto.NewAddressV1(senderPublicKey, 0)
+	if err != nil {
+		return nil, err
+	}
+	recipientPublicKey, _, err := encryption.NewAccountKeys()
+	if err != nil {
+		return nil, err
+	}
+	recipientAddress, err := proto.NewAddressV1(recipientPublicKey, 0)
+	if err != nil {
+		return nil, err
+	}
+	messageID, err := generateMessageID(senderAddress.String(), recipientAddress.String(), createdAt)
+	if err != nil {
+		return nil, err
+	}
+	payloadLength, err := randomIntInclusive(minPayloadBytes, maxPayloadBytes)
+	if err != nil {
+		return nil, err
+	}
+	payload := make([]byte, payloadLength)
+	if _, err := rand.Read(payload); err != nil {
+		return nil, fmt.Errorf("random noise payload: %w", err)
+	}
+
+	messageBlob, err := a.buildPowEnvelopePayload(
+		messageID,
+		senderAddress,
+		senderPrivateKey,
+		recipientAddress,
+		proto.MessageTypeBinary,
+		payload,
+		nil,
+		powTTLSeconds,
+		expiresAt,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("build noise pow envelope: %w", err)
+	}
+	expiresAtSeconds, err := toUnixSeconds(expiresAt)
+	if err != nil {
+		return nil, fmt.Errorf("noise expires_at: %w", err)
+	}
+	syncBlob := model.SyncBlob{
+		BlobID:    proto.DeriveSyncBlobID(recipientAddress.StreamID(), messageBlob.Payload),
+		Blob:      messageBlob.Payload,
+		Source:    model.SyncBlobSourceLocal,
+		ExpiresAt: expiresAtSeconds,
+	}
+	if _, err := a.storage.InsertSyncBlob(ctx, syncBlob); err != nil {
+		return nil, err
+	}
+	if err := a.syncWorker.addBlob(syncBlob); err != nil && !errors.Is(err, proto.ErrSyncSourceUnavailable) {
+		return nil, fmt.Errorf("submit noise sync blob %s to sync worker: %w", syncBlob.BlobID.Hex(), err)
+	}
+	slog.Info(
+		"noise blob published",
+		"stream_id",
+		recipientAddress.StreamID().Hex(),
+		"payload_bytes",
+		payloadLength,
+		"pow_raw_score",
+		messageBlob.RawScore,
+		"pow_scale_divisor",
+		messageBlob.ScaleDivisor,
+		"pow_difficulty",
+		messageBlob.Difficulty,
+		"pow_elapsed_ms",
+		messageBlob.Elapsed.Milliseconds(),
+	)
+	return &syncBlob, nil
+}
+
+func randomIntInclusive(minValue int, maxValue int) (int, error) {
+	if maxValue < minValue {
+		return 0, fmt.Errorf("max value %d must be >= min value %d", maxValue, minValue)
+	}
+	span := int64(maxValue) - int64(minValue) + 1
+	n, err := rand.Int(rand.Reader, big.NewInt(span))
+	if err != nil {
+		return 0, fmt.Errorf("random int: %w", err)
+	}
+	return minValue + int(n.Int64()), nil
 }
 
 func deriveMessagePublishTTL(now time.Time, baseTTLSeconds int64) (int64, time.Time) {
@@ -255,10 +386,11 @@ func deriveMessagePublishTTL(now time.Time, baseTTLSeconds int64) (int64, time.T
 }
 
 type preparedPowEnvelopePayload struct {
-	Payload    []byte
-	RawScore   uint64
-	Difficulty uint64
-	Elapsed    time.Duration
+	Payload      []byte
+	RawScore     uint64
+	ScaleDivisor uint64
+	Difficulty   uint64
+	Elapsed      time.Duration
 }
 
 func (a *App) buildPowEnvelopePayload(
@@ -316,7 +448,15 @@ func (a *App) buildPowEnvelopePayload(
 		return preparedPowEnvelopePayload{}, fmt.Errorf("build pow input hash: %w", err)
 	}
 
-	activeConfig := a.activeConfig
+	configTime, err := proto.BlobCreatedAtUnix(encrypted)
+	if err != nil {
+		return preparedPowEnvelopePayload{}, fmt.Errorf("resolve message config time: %w", err)
+	}
+	configState, err := a.configs.ConfigAtUnix(int64(configTime))
+	if err != nil {
+		return preparedPowEnvelopePayload{}, fmt.Errorf("resolve message config: %w", err)
+	}
+	activeConfig := configState.ConfigV1Core
 	ttl := time.Duration(ttlSeconds) * time.Second
 	powRawScore := pow.CalculateRawScore(activeConfig.PowBaseTarget, ttl, len(encryptedPayload))
 	powDifficulty := pow.ScaleDifficulty(powRawScore, activeConfig.PowScaleDivisor)
@@ -348,10 +488,11 @@ func (a *App) buildPowEnvelopePayload(
 		return preparedPowEnvelopePayload{}, fmt.Errorf("serialize pow envelope: %w", err)
 	}
 	return preparedPowEnvelopePayload{
-		Payload:    blobPayload,
-		RawScore:   powRawScore,
-		Difficulty: powDifficulty,
-		Elapsed:    powResult.Elapsed,
+		Payload:      blobPayload,
+		RawScore:     powRawScore,
+		ScaleDivisor: activeConfig.PowScaleDivisor,
+		Difficulty:   powDifficulty,
+		Elapsed:      powResult.Elapsed,
 	}, nil
 }
 

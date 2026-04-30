@@ -7,6 +7,7 @@ import (
 
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/pow"
+	"github.com/waus/ddm-go/pkg/proto"
 	svc "github.com/waus/ddm-go/pkg/service"
 
 	"github.com/charmbracelet/lipgloss"
@@ -64,8 +65,8 @@ func (m appModel) treePaneLines(maxLines int, contentWidth int) []string {
 		return lines
 	}
 
-	if remainingLines >= 3 {
-		hint := mutedStyle.Width(contentWidth).Render("Use Up/Down to navigate, Enter on \"New account\", n to compose, Ctrl+G for metrics.")
+	if remainingLines >= 8 {
+		hint := mutedStyle.Width(contentWidth).Render("Up/Down navigate. n compose. b contacts. Ctrl+G metrics.")
 		hintHeight := lipgloss.Height(hint)
 		if remainingLines > hintHeight {
 			lines = append(lines, hint, "")
@@ -107,7 +108,7 @@ func (m appModel) renderRightPane(width int, height int) string {
 			"Welcome\nCreate an account to populate the tree.\n\nThe worker is already running in the background.",
 		)
 		bottom := blurredBoxStyle.Width(max(1, width-boxFrameWidth)).Height(max(1, bottomHeight-boxFrameHeight)).Render(
-			"Actions\n[a] create account\n[n] compose message\n[r] refresh\n[Ctrl+G] metrics\n[q] quit",
+			"Actions\n[a] create account\n[n] compose message\n[b] contacts\n[r] refresh\n[Ctrl+G] metrics\n[q] quit",
 		)
 		return lipgloss.JoinVertical(lipgloss.Left, top, bottom)
 	}
@@ -241,11 +242,12 @@ func (m appModel) renderStatusPane(width int, height int) string {
 		parts = append(parts, "", mutedStyle.Render("PoW idle."))
 	}
 	parts = append(parts, "", m.renderMainPeersLine())
-	hint := "Tab switches panes. Inbox messages auto-mark read after 1s. Ctrl+G opens metrics. Ctrl+S sends from compose."
+	hint := "Tab panes. b contacts. Ctrl+G metrics. Ctrl+S sends."
 	if m.selectedTreeNode().kind == treeNodeMailbox && m.focus == focusMessages {
-		hint += " PgUp/PgDn scroll details."
+		parts = append(parts, "", mutedStyle.Render(hint), mutedStyle.Render("PgUp/PgDn scroll details."))
+	} else {
+		parts = append(parts, "", mutedStyle.Render(hint))
 	}
-	parts = append(parts, "", mutedStyle.Render(hint))
 	return blurredBoxStyle.
 		Width(innerWidth).
 		Height(max(1, height-boxFrameHeight)).
@@ -302,6 +304,8 @@ func (m appModel) renderModal() string {
 	case modalCompose:
 		m.compose.setDimensions(width - 4)
 		body = m.renderComposeModal()
+	case modalContacts:
+		body = m.renderContactsModal(width - 4)
 	default:
 		body = ""
 	}
@@ -372,6 +376,76 @@ func (m appModel) renderComposeModal() string {
 	return strings.Join(lines, "\n")
 }
 
+func (m appModel) renderContactsModal(width int) string {
+	accountLabel := mutedStyle.Render("Account")
+	if m.contacts.focus == contactsFieldAccount {
+		accountLabel = appTitleStyle.Render("Account")
+	}
+	nameLabel := mutedStyle.Render("Name")
+	if m.contacts.focus == contactsFieldName {
+		nameLabel = appTitleStyle.Render("Name")
+	}
+	addressLabel := mutedStyle.Render("Address")
+	if m.contacts.focus == contactsFieldAddress {
+		addressLabel = appTitleStyle.Render("Address")
+	}
+
+	lines := []string{
+		"Address Book",
+		"",
+		fmt.Sprintf("%s: %s", accountLabel, m.contacts.accountLabel()),
+		"",
+		nameLabel + ":",
+		m.contacts.name.View(),
+		"",
+		addressLabel + ":",
+		m.contacts.address.View(),
+		"",
+		"Contacts",
+	}
+	if len(m.contacts.contacts) == 0 {
+		lines = append(lines, mutedStyle.Render("No contacts for this account."))
+	} else {
+		lines = append(lines, fmt.Sprintf("%-18s  %-24s  %-18s  %s", "Created", "Name", "Address", "Account"))
+		lines = appendContactRows(lines, m.contacts.contacts, true, width)
+		if hasUnapprovedContacts(m.contacts.contacts) {
+			lines = append(lines, "", appTitleStyle.Render("Last contacts"))
+			lines = appendContactRows(lines, m.contacts.contacts, false, width)
+		}
+	}
+	lines = append(lines, "", mutedStyle.Render("Tab moves fields. Left/Right changes account. Ctrl+S or Enter saves. Esc closes."))
+	return strings.Join(lines, "\n")
+}
+
+func appendContactRows(lines []string, contacts []model.Contact, approved bool, width int) []string {
+	for _, contact := range contacts {
+		if contact.Approved != approved {
+			continue
+		}
+		lines = append(lines, fmt.Sprintf(
+			"%-18s  %-24s  %-18s  %s",
+			formatLocalDateTime(contact.CreatedAt),
+			truncateRunes(formatContactName(contact), 24),
+			shortAddress(contact.Address),
+			shortAddress(contact.Account),
+		))
+		if len(lines) > max(12, width/2) {
+			lines = append(lines, mutedStyle.Render("..."))
+			break
+		}
+	}
+	return lines
+}
+
+func hasUnapprovedContacts(contacts []model.Contact) bool {
+	for _, contact := range contacts {
+		if !contact.Approved {
+			return true
+		}
+	}
+	return false
+}
+
 func (m appModel) renderModalStatus() string {
 	parts := make([]string, 0, 2)
 	if m.errMsg != "" {
@@ -418,6 +492,7 @@ func (m appModel) renderMessageLine(message model.Message, mailbox svc.Mailbox) 
 	} else if !message.IsRead {
 		readMarker = "N"
 	}
+	peer = m.contactDisplayName(peer)
 	preview := printablePayload(message.PayloadType, message.Payload)
 	preview = strings.ReplaceAll(preview, "\n", " ")
 	preview = truncateRunes(preview, 40)
@@ -442,8 +517,8 @@ func (m appModel) detailText() string {
 			fmt.Sprintf("ID:       %s", formatMessageIDAsUUID(message.ID.String())),
 			fmt.Sprintf("State:    %s", message.State),
 			fmt.Sprintf("Type:     %s", message.PayloadType.String()),
-			fmt.Sprintf("From:     %s", message.SenderAddress),
-			fmt.Sprintf("To:       %s (stream: %s)", message.RecipientAddress, message.StreamID.Hex()),
+			fmt.Sprintf("From:     %s", m.contactDisplayName(message.SenderAddress)),
+			fmt.Sprintf("To:       %s (stream: %s)", m.contactDisplayName(message.RecipientAddress), message.StreamID.Hex()),
 			fmt.Sprintf("Created:  %s (TTL: %s)", formatLocalDateTime(message.CreatedAt), time.Duration(message.TTLSeconds)*time.Second),
 			"",
 			printablePayload(message.PayloadType, message.Payload),
@@ -466,6 +541,31 @@ func (m appModel) detailText() string {
 	default:
 		return "Create an account to begin."
 	}
+}
+
+func (m appModel) contactDisplayName(address string) string {
+	for _, contact := range m.messageContacts {
+		if contact.Address == address && strings.TrimSpace(contact.Name) != "" {
+			return formatContactName(contact)
+		}
+	}
+	return address
+}
+
+func formatContactName(contact model.Contact) string {
+	name := contact.Name
+	if strings.TrimSpace(name) == "" {
+		name = mutedStyle.Render("(unnamed)")
+	}
+	if isSilentContact(contact) {
+		return "[S] " + name
+	}
+	return name
+}
+
+func isSilentContact(contact model.Contact) bool {
+	address, err := proto.ParseAddress(contact.Address)
+	return err == nil && !address.RequiresACK()
 }
 
 func formatLocalDateTime(t time.Time) string {

@@ -32,15 +32,9 @@ type rpcResponse struct {
 	Status  uint8
 	Error   string
 	Peers   []string
-	Configs []rpcConfigRecord
+	Configs [][]byte
 	Blobs   []rpcBlobResult
 	Node    *rpcMessageIndexNode
-}
-
-type rpcConfigRecord struct {
-	_       struct{} `cbor:",toarray"`
-	Version uint8
-	Payload []byte
 }
 
 type rpcBlobResult struct {

@@ -18,6 +18,19 @@ type Account struct {
 	CreatedAt  time.Time
 }
 
+// Contact is a correspondent address scoped to one local account.
+type Contact struct {
+	ID               int64
+	Address          string
+	Account          string
+	Name             string
+	Approved         bool
+	LastDeliveryTime string
+	Trust            int64
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
 // Message is a local unencrypted message record (outbound or inbound).
 type Message struct {
 	ID               uuid.UUID
@@ -48,17 +61,4 @@ type SyncBlob struct {
 type SyncBlobIndexRecord struct {
 	BlobID    proto.SyncBlobID
 	ExpiresAt uint32
-}
-
-// ConfigRecord is a versioned configuration record with opaque payload.
-type ConfigRecord struct {
-	Version uint8  `json:"version"`
-	Payload []byte `json:"payload"`
-}
-
-// StoredConfigRecord is a config record with extracted timeline metadata.
-type StoredConfigRecord struct {
-	SeqNo      uint64
-	ActiveFrom time.Time
-	Record     ConfigRecord
 }

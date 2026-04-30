@@ -42,8 +42,8 @@ func TestSyncSourceHTTPHandlerServesHexJSON(t *testing.T) {
 	if len(configsResponse.Configs) == 0 {
 		t.Fatal("expected at least one config")
 	}
-	if _, err := hex.DecodeString(configsResponse.Configs[0].PayloadHex); err != nil {
-		t.Fatalf("decode config payload hex: %v", err)
+	if _, err := hex.DecodeString(configsResponse.Configs[0]); err != nil {
+		t.Fatalf("decode config record hex: %v", err)
 	}
 
 	var rootResponse RootResponse
@@ -278,15 +278,14 @@ type testSyncSource struct {
 }
 
 func newTestSyncSource() *testSyncSource {
+	configRecord, err := proto.BuildConfigRecord(1, []byte{0x07})
+	if err != nil {
+		panic(err)
+	}
 	return &testSyncSource{
-		configs: []proto.ConfigRecord{
-			{
-				Version: 1,
-				Payload: []byte("config payload"),
-			},
-		},
-		blobs: make(map[proto.SyncBlobID][]byte),
-		nodes: make(map[proto.MessageIndexNodeID]proto.MessageIndexNode),
+		configs: []proto.ConfigRecord{configRecord},
+		blobs:   make(map[proto.SyncBlobID][]byte),
+		nodes:   make(map[proto.MessageIndexNodeID]proto.MessageIndexNode),
 	}
 }
 
@@ -303,10 +302,7 @@ func (s *testSyncSource) GetConfigs(context.Context) ([]proto.ConfigRecord, erro
 	}
 	out := make([]proto.ConfigRecord, len(s.configs))
 	for idx, config := range s.configs {
-		out[idx] = proto.ConfigRecord{
-			Version: config.Version,
-			Payload: append([]byte(nil), config.Payload...),
-		}
+		out[idx] = config.Clone()
 	}
 	return out, nil
 }

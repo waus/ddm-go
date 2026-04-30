@@ -24,7 +24,7 @@ type ErrorResponse struct {
 }
 
 type ConfigsResponse struct {
-	Configs []ConfigRecord `json:"configs"`
+	Configs []string `json:"configs"`
 }
 
 type BlobLookupResponse struct {
@@ -42,11 +42,6 @@ type RootResponse struct {
 
 type NodeResponse struct {
 	Node *MessageIndexNodeResponse `json:"node"`
-}
-
-type ConfigRecord struct {
-	Version    uint8  `json:"version"`
-	PayloadHex string `json:"payload_hex"`
 }
 
 type BlobLookupResult struct {
@@ -240,13 +235,10 @@ func (s *Server) handleConfigs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	response := ConfigsResponse{
-		Configs: make([]ConfigRecord, 0, len(configs)),
+		Configs: make([]string, 0, len(configs)),
 	}
 	for _, config := range configs {
-		response.Configs = append(response.Configs, ConfigRecord{
-			Version:    config.Version,
-			PayloadHex: encodeHex(config.Payload),
-		})
+		response.Configs = append(response.Configs, encodeHex(config.Bytes()))
 	}
 	writeJSON(w, http.StatusOK, response)
 }

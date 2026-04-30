@@ -105,6 +105,9 @@ func (a *App) tryStoreImportedMessageForAccount(
 	if err := a.storage.InsertMessage(ctx, inbound); err != nil {
 		return false, err
 	}
+	if err := a.ensureDiscoveredContact(ctx, account.Address, decrypted.Sender.String()); err != nil {
+		return false, err
+	}
 	if len(decrypted.AckData) > 0 {
 		a.publishEmbeddedAckForStoredMessage(ctx, decrypted.AckData, inbound, decrypted.Sender, account)
 	}
@@ -150,7 +153,7 @@ func (a *App) publishEmbeddedAckForStoredMessage(
 		return
 	}
 
-	blobID, encrypted, err := proto.ParseAndValidateBlob(blobPayload, a.currentSyncRuntime())
+	blobID, encrypted, err := a.validateSyncBlob(blobPayload)
 	if err != nil {
 		slog.Debug("ignore invalid embedded ack blob", "error", err)
 		return

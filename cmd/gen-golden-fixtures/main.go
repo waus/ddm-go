@@ -116,9 +116,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("build config payload fixture: %w", err)
 	}
-	configRecord := proto.ConfigRecord{
-		Version: proto.ConfigRecordVersionV1,
-		Payload: append([]byte(nil), configPayload.SignedPayload...),
+	configRecord, err := proto.BuildConfigRecord(proto.ConfigRecordVersionV1, configPayload.SignedPayload)
+	if err != nil {
+		return fmt.Errorf("build config record fixture: %w", err)
 	}
 
 	plaintext := proto.UnencryptedMessageData{
@@ -207,10 +207,7 @@ func run() error {
 	branchNodeID := branchNode.Hash()
 
 	httpConfigsJSON, err := json.MarshalIndent(syncsourcehttp.ConfigsResponse{
-		Configs: []syncsourcehttp.ConfigRecord{{
-			Version:    configRecord.Version,
-			PayloadHex: hex.EncodeToString(configRecord.Payload),
-		}},
+		Configs: []string{hex.EncodeToString(configRecord.Bytes())},
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal http configs json fixture: %w", err)
@@ -388,8 +385,9 @@ func messageIndexNodeToHTTPFixture(node proto.MessageIndexNode) (syncsourcehttp.
 
 func configRecordFixtureJSON(address proto.Address, record proto.ConfigRecord, payload proto.ConfigV1Payload, adminPublicKey ed25519.PublicKey) map[string]any {
 	return map[string]any{
-		"version":              record.Version,
-		"payload_hex":          hex.EncodeToString(record.Payload),
+		"version":              proto.ConfigRecordVersionV1,
+		"record_hex":           hex.EncodeToString(record.Bytes()),
+		"payload_hex":          hex.EncodeToString(payload.SignedPayload),
 		"seq_no":               payload.SeqNo,
 		"active_from_unix":     payload.ActiveFrom.Unix(),
 		"pow_base_target":      payload.PowBaseTarget,
