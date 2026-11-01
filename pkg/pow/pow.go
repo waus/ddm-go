@@ -22,11 +22,8 @@ func CalculateRawScore(base uint64, ttl time.Duration, payloadBytes int) uint64 
 }
 
 func ScaleDifficulty(rawScore uint64, divisor uint64) uint64 {
-	if rawScore == 0 {
-		return 0
-	}
 	if divisor <= 1 {
-		return rawScore
+		divisor = 1
 	}
 	scaled := rawScore / divisor
 	if scaled == 0 {

@@ -20,7 +20,7 @@ type unencryptedEnvelopeForTest struct {
 	SignedBody []byte
 }
 
-func TestTryStoreImportedMessageForAccountRejectsInvalidUnencryptedMessage(t *testing.T) {
+func TestProcessImportedEncryptedMessageRejectsInvalidUnencryptedMessage(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -61,12 +61,8 @@ func TestTryStoreImportedMessageForAccountRejectsInvalidUnencryptedMessage(t *te
 		t.Run(tt.name, func(t *testing.T) {
 			encrypted := mustBuildImportedEncryptedMessageForTest(t, *receiver, *sender, tt.mutate)
 
-			handled, err := receiverService.tryStoreImportedMessageForAccount(ctx, *receiver, encrypted)
-			if err != nil {
-				t.Fatalf("try store imported message: %v", err)
-			}
-			if handled {
-				t.Fatalf("expected message with invalid %s to be ignored", tt.name)
+			if err := receiverService.processImportedEncryptedMessage(ctx, encrypted); err != nil {
+				t.Fatalf("process imported message: %v", err)
 			}
 
 			inbox, err := receiverService.storage.ListMessagesByRecipientAddress(ctx, receiver.Address)
@@ -80,7 +76,7 @@ func TestTryStoreImportedMessageForAccountRejectsInvalidUnencryptedMessage(t *te
 	}
 }
 
-func TestTryStoreImportedAckMarksOutboundMessageDelivered(t *testing.T) {
+func TestProcessImportedAckMarksOutboundMessageDelivered(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -117,12 +113,8 @@ func TestTryStoreImportedAckMarksOutboundMessageDelivered(t *testing.T) {
 		append([]byte(nil), ackedMessageID[:]...),
 		nil,
 	)
-	handled, err := service.tryStoreImportedMessageForAccount(ctx, *account, encrypted)
-	if err != nil {
-		t.Fatalf("try store imported ack: %v", err)
-	}
-	if !handled {
-		t.Fatal("expected ack to be handled")
+	if err := service.processImportedEncryptedMessage(ctx, encrypted); err != nil {
+		t.Fatalf("process imported ack: %v", err)
 	}
 
 	stored, err := service.storage.GetMessageByID(ctx, ackedMessageID)
@@ -147,7 +139,7 @@ func TestTryStoreImportedAckMarksOutboundMessageDelivered(t *testing.T) {
 	}
 }
 
-func TestTryStoreImportedAckIgnoresUnexpectedSender(t *testing.T) {
+func TestProcessImportedAckIgnoresUnexpectedSender(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -188,12 +180,8 @@ func TestTryStoreImportedAckIgnoresUnexpectedSender(t *testing.T) {
 		append([]byte(nil), ackedMessageID[:]...),
 		nil,
 	)
-	handled, err := service.tryStoreImportedMessageForAccount(ctx, *account, encrypted)
-	if err != nil {
-		t.Fatalf("try store imported ack: %v", err)
-	}
-	if !handled {
-		t.Fatal("expected decryptable ack to be handled")
+	if err := service.processImportedEncryptedMessage(ctx, encrypted); err != nil {
+		t.Fatalf("process imported ack: %v", err)
 	}
 
 	stored, err := service.storage.GetMessageByID(ctx, ackedMessageID)

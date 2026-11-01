@@ -1,4 +1,4 @@
-package service
+package syncengine
 
 import (
 	"context"
@@ -9,7 +9,8 @@ import (
 	"github.com/waus/ddm-go/pkg/model"
 )
 
-func (w *syncWorker) addServer(ctx context.Context, server model.Server) error {
+// AddServer starts a listener independently of outgoing transport registration.
+func (w *Worker) AddServer(ctx context.Context, server model.Server) error {
 	if server == nil {
 		return fmt.Errorf("sync server must not be nil")
 	}
@@ -20,24 +21,34 @@ func (w *syncWorker) addServer(ctx context.Context, server model.Server) error {
 	if err := server.Start(ctx, w); err != nil {
 		return err
 	}
-	if err := w.restoreStoredPeerSources(ctx, server); err != nil {
-		server.Stop(ctx)
-		return err
-	}
 	w.appendServer(server)
 	return nil
 }
 
-func (w *syncWorker) restoreStoredPeerSources(ctx context.Context, server model.Server) error {
+// RegisterTransport enables outgoing sources and restores matching stored peers.
+func (w *Worker) RegisterTransport(ctx context.Context, transport model.Transport) error {
+	if transport == nil || transport.ProtocolName() == "" {
+		return fmt.Errorf("sync transport protocol name must not be empty")
+	}
+	if err := w.restoreStoredPeerSources(ctx, transport); err != nil {
+		return err
+	}
+	w.serversMu.Lock()
+	defer w.serversMu.Unlock()
+	w.transports = append(w.transports, transport)
+	return nil
+}
+
+func (w *Worker) restoreStoredPeerSources(ctx context.Context, transport model.Transport) error {
 	peers, err := w.storage.ListPeers(ctx)
 	if err != nil {
 		return err
 	}
 	for _, peer := range peers {
-		if !server.PeerMatch(peer.ID) {
+		if !transport.PeerMatch(peer.ID) {
 			continue
 		}
-		source, err := server.CreatePeerSource(ctx, peer.ID)
+		source, err := transport.CreatePeerSource(ctx, peer.ID)
 		if err != nil {
 			slog.Warn("restore stored sync source failed", "source_id", peer.ID, "error", err)
 			continue
@@ -54,7 +65,7 @@ func (w *syncWorker) restoreStoredPeerSources(ctx context.Context, server model.
 	return nil
 }
 
-func (w *syncWorker) stopServers(ctx context.Context) {
+func (w *Worker) stopServers(ctx context.Context) {
 	w.serversMu.Lock()
 	defer w.serversMu.Unlock()
 	for _, server := range w.servers {
@@ -62,13 +73,14 @@ func (w *syncWorker) stopServers(ctx context.Context) {
 	}
 }
 
-func (w *syncWorker) appendServer(server model.Server) {
+func (w *Worker) appendServer(server model.Server) {
 	w.serversMu.Lock()
 	defer w.serversMu.Unlock()
 	w.servers = append(w.servers, server)
 }
 
-func (w *syncWorker) activeServerProtocols() []string {
+// ActiveServerProtocols returns protocol names for currently registered servers.
+func (w *Worker) ActiveServerProtocols() []string {
 	w.serversMu.Lock()
 	defer w.serversMu.Unlock()
 	out := make([]string, 0, len(w.servers))
@@ -78,18 +90,18 @@ func (w *syncWorker) activeServerProtocols() []string {
 	return out
 }
 
-func (w *syncWorker) matchServer(id string) model.Server {
+func (w *Worker) matchTransport(id string) model.Transport {
 	w.serversMu.Lock()
 	defer w.serversMu.Unlock()
-	for _, server := range w.servers {
-		if server.PeerMatch(id) {
-			return server
+	for _, transport := range w.transports {
+		if transport.PeerMatch(id) {
+			return transport
 		}
 	}
 	return nil
 }
 
-func (w *syncWorker) runPeerDiscoveryWorker(ctx context.Context) {
+func (w *Worker) runPeerDiscoveryWorker(ctx context.Context) {
 	discoveryTicker := time.NewTicker(time.Second)
 	defer discoveryTicker.Stop()
 	pexTicker := time.NewTicker(time.Second)
@@ -109,7 +121,7 @@ func (w *syncWorker) runPeerDiscoveryWorker(ctx context.Context) {
 	}
 }
 
-func (w *syncWorker) pex(ctx context.Context) {
+func (w *Worker) pex(ctx context.Context) {
 	for _, source := range w.peerExchangeSources() {
 		peers, err := source.DiscoverPeers(ctx)
 		if err != nil {
@@ -120,30 +132,30 @@ func (w *syncWorker) pex(ctx context.Context) {
 	}
 }
 
-func (w *syncWorker) discoverPeers(ctx context.Context) {
-	for _, server := range w.peerDiscroveryServers() {
-		peers, err := server.DiscoverPeers(ctx)
+func (w *Worker) discoverPeers(ctx context.Context) {
+	for _, transport := range w.peerDiscoveryTransports() {
+		peers, err := transport.DiscoverPeers(ctx)
 		if err != nil {
-			slog.Debug("discover server peers failed", "protocol", server.ProtocolName(), "error", err)
+			slog.Debug("discover transport peers failed", "protocol", transport.ProtocolName(), "error", err)
 			continue
 		}
 		addDiscoveredPeers(ctx, peers, w.AddSource)
 	}
 }
 
-func (w *syncWorker) peerDiscroveryServers() []model.Server {
+func (w *Worker) peerDiscoveryTransports() []model.PeerDiscoverer {
 	w.serversMu.Lock()
 	defer w.serversMu.Unlock()
-	var out []model.Server
-	for _, server := range w.servers {
-		if server.Flags().Has(model.ServerFlagsDiscovery) {
-			out = append(out, server)
+	var out []model.PeerDiscoverer
+	for _, transport := range w.transports {
+		if discovery, ok := transport.(model.PeerDiscoverer); ok {
+			out = append(out, discovery)
 		}
 	}
 	return out
 }
 
-func (w *syncWorker) peerExchangeSources() []model.Source {
+func (w *Worker) peerExchangeSources() []model.Source {
 	return w.sources.peerExchangeSources()
 }
 

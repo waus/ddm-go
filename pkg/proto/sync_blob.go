@@ -119,7 +119,7 @@ func parseAndValidateBlobAt(
 	if encrypted.ExpiresTime < currentTime {
 		return SyncBlobID{}, EncryptedMessage{}, fmt.Errorf("encrypted messages is expired")
 	}
-	maxExpiresAt := uint64(currentTime) + uint64(encrypted.TTL) + 2
+	maxExpiresAt := uint64(currentTime) + uint64(encrypted.TTL)
 	if uint64(encrypted.ExpiresTime) > maxExpiresAt {
 		return SyncBlobID{}, EncryptedMessage{}, fmt.Errorf("expires_time exceeds ttl-bound lifetime")
 	}

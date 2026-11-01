@@ -13,7 +13,7 @@ import (
 
 	"github.com/waus/ddm-go/pkg/encryption"
 	"github.com/waus/ddm-go/pkg/proto"
-	syncsourcehttp "github.com/waus/ddm-go/pkg/service/http"
+	syncsourcehttp "github.com/waus/ddm-go/pkg/syncengine/transports/http"
 
 	"github.com/fxamacker/cbor/v2"
 )

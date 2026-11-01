@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/waus/ddm-go/pkg/encryption"
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/proto"
 
@@ -17,48 +16,20 @@ func (a *App) processImportedEncryptedMessage(
 	ctx context.Context,
 	encrypted proto.EncryptedMessage,
 ) error {
-	accounts, err := a.storage.ListAccountsByStreamID(ctx, encrypted.StreamNumber)
-	if err != nil {
-		return err
-	}
-	if len(accounts) == 0 {
+	candidate, ok := a.accountManager.DecryptImportedMessage(encrypted)
+	if !ok {
 		return nil
 	}
-
-	for _, account := range accounts {
-		if account.StreamID != encrypted.StreamNumber {
-			continue
-		}
-
-		handled, err := a.tryStoreImportedMessageForAccount(ctx, account, encrypted)
-		if err != nil {
-			return err
-		}
-		if handled {
-			return nil
-		}
-	}
-	return nil
+	_, err := a.storeDecodedImportedMessageForAccount(ctx, candidate.account, encrypted, candidate.decrypted)
+	return err
 }
 
-func (a *App) tryStoreImportedMessageForAccount(
+func (a *App) storeDecodedImportedMessageForAccount(
 	ctx context.Context,
 	account model.Account,
 	encrypted proto.EncryptedMessage,
+	decrypted proto.UnencryptedMessageData,
 ) (bool, error) {
-	plaintext, err := encryption.DecryptWithPrivateKey(account.PrivateKey, encrypted.Payload)
-	if err != nil {
-		return false, nil
-	}
-
-	decrypted, err := (proto.UnencryptedMessageData{}).FromBytes(plaintext)
-	if err != nil {
-		return false, nil
-	}
-	if err := decrypted.Validate(); err != nil {
-		return false, nil
-	}
-
 	messageID, err := uuid.FromBytes(decrypted.MessageID[:])
 	if err != nil {
 		return false, err
@@ -172,7 +143,7 @@ func (a *App) publishEmbeddedAckForStoredMessage(
 	if !inserted {
 		return
 	}
-	if err := a.syncWorker.addBlob(ackBlob); err != nil && !errors.Is(err, proto.ErrSyncSourceUnavailable) {
+	if err := a.syncWorker.AddBlob(ackBlob); err != nil && !errors.Is(err, proto.ErrSyncSourceUnavailable) {
 		slog.Debug("submit embedded ack blob", "blob_id", blobID.Hex(), "error", err)
 	}
 }

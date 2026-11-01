@@ -22,22 +22,6 @@ func TestAddRandomTTLJitterWithUpperBound(t *testing.T) {
 	}
 }
 
-func TestAddRandomExpiresJitterUsesFivePercentUpperBound(t *testing.T) {
-	t.Parallel()
-
-	base := 200 * time.Second
-	got := addRandomDurationJitterWith(base, expiresJitterDivisor, func(max time.Duration) (time.Duration, error) {
-		if max != 10*time.Second {
-			t.Fatalf("unexpected max jitter: %s", max)
-		}
-		return max, nil
-	})
-	want := 210 * time.Second
-	if got != want {
-		t.Fatalf("expected %s, got %s", want, got)
-	}
-}
-
 func TestAddRandomTTLJitterWithDrawError(t *testing.T) {
 	t.Parallel()
 
@@ -86,7 +70,7 @@ func TestAddRandomTTLJitterWithClampsOverflow(t *testing.T) {
 	}
 }
 
-func TestDeriveJitteredTTLsWithClampsExpiresToPowTTL(t *testing.T) {
+func TestDeriveJitteredTTLsWithUsesTTLJitterAsExpiresJitterBound(t *testing.T) {
 	t.Parallel()
 
 	powTTL, expiresTTL := deriveJitteredTTLsWith(
@@ -98,7 +82,7 @@ func TestDeriveJitteredTTLsWithClampsExpiresToPowTTL(t *testing.T) {
 			return 0, nil
 		},
 		func(max time.Duration) (time.Duration, error) {
-			if max != 5*time.Second {
+			if max != 10*time.Second {
 				t.Fatalf("unexpected expires max jitter: %s", max)
 			}
 			return max, nil
@@ -107,8 +91,8 @@ func TestDeriveJitteredTTLsWithClampsExpiresToPowTTL(t *testing.T) {
 	if powTTL != 100*time.Second {
 		t.Fatalf("pow ttl = %s, want %s", powTTL, 100*time.Second)
 	}
-	if expiresTTL != powTTL {
-		t.Fatalf("expires ttl = %s, want clamp to pow ttl %s", expiresTTL, powTTL)
+	if expiresTTL != 100*time.Second {
+		t.Fatalf("expires ttl = %s, want %s", expiresTTL, 100*time.Second)
 	}
 }
 
@@ -124,7 +108,7 @@ func TestDeriveJitteredTTLsWithKeepsExpiresWhenWithinBound(t *testing.T) {
 			return max, nil
 		},
 		func(max time.Duration) (time.Duration, error) {
-			if max != 5*time.Second {
+			if max != 10*time.Second {
 				t.Fatalf("unexpected expires max jitter: %s", max)
 			}
 			return max / 2, nil
@@ -133,8 +117,8 @@ func TestDeriveJitteredTTLsWithKeepsExpiresWhenWithinBound(t *testing.T) {
 	if powTTL != 110*time.Second {
 		t.Fatalf("pow ttl = %s, want %s", powTTL, 110*time.Second)
 	}
-	if expiresTTL != 102500*time.Millisecond {
-		t.Fatalf("expires ttl = %s, want %s", expiresTTL, 102500*time.Millisecond)
+	if expiresTTL != 105*time.Second {
+		t.Fatalf("expires ttl = %s, want %s", expiresTTL, 105*time.Second)
 	}
 }
 
@@ -153,7 +137,7 @@ func TestDeriveAckJitteredTTLWithAddsJitterOnStoredMessageTiming(t *testing.T) {
 			return max, nil
 		},
 		func(max time.Duration) (time.Duration, error) {
-			if max != 4*time.Second {
+			if max != 10*time.Second {
 				t.Fatalf("unexpected expires max jitter: %s", max)
 			}
 			return max, nil
@@ -162,12 +146,12 @@ func TestDeriveAckJitteredTTLWithAddsJitterOnStoredMessageTiming(t *testing.T) {
 	if ttlSeconds != 110 {
 		t.Fatalf("ttl seconds = %d, want %d", ttlSeconds, 110)
 	}
-	if want := createdAt.Add(84 * time.Second); !expiresAt.Equal(want) {
+	if want := createdAt.Add(90 * time.Second); !expiresAt.Equal(want) {
 		t.Fatalf("expires at = %s, want %s", expiresAt, want)
 	}
 }
 
-func TestDeriveAckJitteredTTLWithClampsExpiresToAckTTL(t *testing.T) {
+func TestDeriveAckJitteredTTLWithKeepsExpiryInsideSelectedTTL(t *testing.T) {
 	t.Parallel()
 
 	createdAt := time.Date(2026, time.April, 19, 10, 0, 0, 0, time.UTC)

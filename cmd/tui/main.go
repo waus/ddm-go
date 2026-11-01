@@ -10,7 +10,7 @@ import (
 	"github.com/waus/ddm-go/internal/flagutil"
 	"github.com/waus/ddm-go/internal/httpcfg"
 	svc "github.com/waus/ddm-go/pkg/service"
-	p2pserver "github.com/waus/ddm-go/pkg/service/p2p"
+	p2pserver "github.com/waus/ddm-go/pkg/syncengine/transports/p2p"
 
 	tea "github.com/charmbracelet/bubbletea"
 )

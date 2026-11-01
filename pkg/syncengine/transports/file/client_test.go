@@ -543,6 +543,37 @@ func TestSyncSourceFileInitializesSchemaForEmptyExistingFile(t *testing.T) {
 	assertTableExists(t, db, "branches")
 }
 
+func TestSyncSourceFileUsesMemoryJournal(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "sync-source.sqlite")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatalf("create empty file: %v", err)
+	}
+
+	source, err := NewSyncSourceClient(fileURI(path))
+	if err != nil {
+		t.Fatalf("new file source: %v", err)
+	}
+	defer func() { source.Stop() }()
+
+	var journalMode string
+	if err := source.db.QueryRow(`PRAGMA journal_mode;`).Scan(&journalMode); err != nil {
+		t.Fatalf("query journal mode: %v", err)
+	}
+	if journalMode != "memory" {
+		t.Fatalf("journal mode = %q, want memory", journalMode)
+	}
+
+	var tempStore int
+	if err := source.db.QueryRow(`PRAGMA temp_store;`).Scan(&tempStore); err != nil {
+		t.Fatalf("query temp store: %v", err)
+	}
+	if tempStore != 2 {
+		t.Fatalf("temp store = %d, want 2", tempStore)
+	}
+}
+
 func TestSyncSourceFileInitializesMissingTables(t *testing.T) {
 	t.Parallel()
 

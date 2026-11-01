@@ -64,6 +64,10 @@ func NewSyncSourceClientContext(ctx context.Context, upstream string) (*SyncSour
 		_ = db.Close()
 		return nil, err
 	}
+	if err := client.configureConnection(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := client.initSchema(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -79,6 +83,16 @@ func NewSyncSourceClientContext(ctx context.Context, upstream string) (*SyncSour
 	}
 	client.rootID = rootID
 	return client, nil
+}
+
+func (c *SyncSourceClient) configureConnection(ctx context.Context) error {
+	if _, err := c.db.ExecContext(ctx, querySetFileJournalModeMemory); err != nil {
+		return fmt.Errorf("set sqlite journal mode memory: %w", err)
+	}
+	if _, err := c.db.ExecContext(ctx, querySetFileTempStoreMemory); err != nil {
+		return fmt.Errorf("set sqlite temp store memory: %w", err)
+	}
+	return nil
 }
 
 func (c *SyncSourceClient) Stop() {

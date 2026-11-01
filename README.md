@@ -58,7 +58,7 @@ Common service operations:
 - `ListMailboxMessages` reads inbox and outbox messages.
 - `StartP2PDaemon` starts the libp2p sync server.
 - `StartHTTPDaemon` starts the HTTP JSON sync API.
-- `AddSource` adds an upstream sync source: `http(s)` URL, `file://` SQLite URL, or libp2p multiaddr.
+- `AddSource` adds an upstream sync source: `http(s)` URL, `file://` SQLite URL, or libp2p multiaddr. HTTP and file sources do not require a local listener; libp2p sources use the P2P daemon host.
 
 ## TUI
 

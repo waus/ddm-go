@@ -71,23 +71,6 @@ func (a *App) sendMessage(
 		return nil, fmt.Errorf("unsupported payload type %d", payloadType)
 	}
 
-	senderAddressRaw := strings.TrimSpace(sender.Address)
-	if senderAddressRaw == "" {
-		return nil, fmt.Errorf("sender address must not be empty")
-	}
-	senderAddressParsed, err := proto.ParseAddress(senderAddressRaw)
-	if err != nil {
-		return nil, fmt.Errorf("sender address: %w", err)
-	}
-	senderAddress := senderAddressParsed.String()
-	localSender, err := a.storage.GetAccountByAddress(ctx, senderAddress)
-	if err != nil {
-		return nil, err
-	}
-	if localSender == nil {
-		return nil, fmt.Errorf("sender address not found in local db")
-	}
-
 	createdAt := time.Now().UTC()
 	ttlSeconds := int64(ttl / time.Second)
 	if ttlSeconds <= 0 {
@@ -95,13 +78,13 @@ func (a *App) sendMessage(
 	}
 	expiresAt := createdAt.Add(time.Duration(ttlSeconds) * time.Second)
 	recipientAddress := recipient.String()
-	messageID, err := generateMessageID(localSender.Address, recipientAddress, createdAt)
+	messageID, err := generateMessageID(sender.Address, recipientAddress, createdAt)
 	if err != nil {
 		return nil, err
 	}
 	localMessage := model.Message{
 		ID:               messageID,
-		SenderAddress:    localSender.Address,
+		SenderAddress:    sender.Address,
 		RecipientAddress: recipientAddress,
 		CreatedAt:        createdAt,
 		UpdatedAt:        createdAt,
@@ -117,7 +100,7 @@ func (a *App) sendMessage(
 	if err := a.storage.InsertMessage(ctx, localMessage); err != nil {
 		return nil, err
 	}
-	if err := a.ensureDiscoveredContact(ctx, localSender.Address, recipientAddress); err != nil {
+	if err := a.ensureDiscoveredContact(ctx, sender.Address, recipientAddress); err != nil {
 		return nil, err
 	}
 	a.outboxQueue <- localMessage.ID
@@ -154,11 +137,8 @@ func (a *App) publishStoredMessage(ctx context.Context, message model.Message, f
 	if err != nil {
 		return fmt.Errorf("parse recipient address for message %s: %w", message.ID, err)
 	}
-	sender, err := a.storage.GetAccountByAddress(ctx, senderAddress.String())
-	if err != nil {
-		return err
-	}
-	if sender == nil {
+	sender, ok := a.accountManager.AccountByAddress(senderAddress.String())
+	if !ok {
 		return fmt.Errorf("sender account not found for message %s", message.ID)
 	}
 	publishNow := time.Now().UTC()
@@ -218,7 +198,7 @@ func (a *App) publishStoredMessage(ctx context.Context, message model.Message, f
 	if err != nil {
 		return err
 	}
-	if err := a.syncWorker.addBlob(syncBlob); err != nil && !errors.Is(err, proto.ErrSyncSourceUnavailable) {
+	if err := a.syncWorker.AddBlob(syncBlob); err != nil && !errors.Is(err, proto.ErrSyncSourceUnavailable) {
 		return fmt.Errorf("submit sync blob %s to sync worker: %w", syncBlob.BlobID.Hex(), err)
 	}
 	updatedAt := time.Now().UTC()
@@ -339,7 +319,7 @@ func (a *App) publishEphemeralRandomMessage(
 	if _, err := a.storage.InsertSyncBlob(ctx, syncBlob); err != nil {
 		return nil, err
 	}
-	if err := a.syncWorker.addBlob(syncBlob); err != nil && !errors.Is(err, proto.ErrSyncSourceUnavailable) {
+	if err := a.syncWorker.AddBlob(syncBlob); err != nil && !errors.Is(err, proto.ErrSyncSourceUnavailable) {
 		return nil, fmt.Errorf("submit noise sync blob %s to sync worker: %w", syncBlob.BlobID.Hex(), err)
 	}
 	slog.Info(

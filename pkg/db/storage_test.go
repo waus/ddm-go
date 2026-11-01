@@ -31,7 +31,7 @@ func mustDecodeHex(value string) []byte {
 
 func mustBuildDefaultConfigRecord() proto.ConfigRecord {
 	record, err := proto.ParseConfigRecord(mustDecodeHex(
-		"8201d28443a10127a058918519076f1a659431801903e8191ccd5880dff91e2d2fe04b05c94cd448db087c86c1e8a3aa27147cc6a6a29bfb3dad8d85b24e4a4cc2a1a06531603f15f5a41d52b63a53a6d60d647faeb169a12e78d900f22c14bb32e18ab9d99d37403c1860d5b84c6fc0b53b462b9ef193762a84efe6872f72348e210e0584d521a26ee9f983473e2feefe1ff5470abf0f13ea3e8bbd58409fa95a44b0ef9f2ba30a0f389896696ae602067f7f4235afd0e0ec9a269f6071b2e0fe5b01be5f9fd6ce1a29a86b65f45524c44c11d85fbf14609ee04c2cdc06",
+		"8201d28443a10127a0588f85011a69f330321903e8191ccd5880dff91e2d2fe04b05c94cd448db087c86c1e8a3aa27147cc6a6a29bfb3dad8d85b24e4a4cc2a1a06531603f15f5a41d52b63a53a6d60d647faeb169a12e78d900f22c14bb32e18ab9d99d37403c1860d5b84c6fc0b53b462b9ef193762a84efe6872f72348e210e0584d521a26ee9f983473e2feefe1ff5470abf0f13ea3e8bbd5840ffaa7fc72e6934f9631e6c866d55e67ea917d861f5915f050774675436be471bb078e733e28662ffff6aed5e878b2b00ee027f2d377649dd7e1dea6db417360b",
 	))
 	if err != nil {
 		panic(fmt.Sprintf("parse default config record: %v", err))
@@ -78,8 +78,8 @@ func TestOpenStorageSeedsDefaultConfigRecordWhenTableIsEmpty(t *testing.T) {
 	).Scan(&seqNo); err != nil {
 		t.Fatalf("query seeded config seqno: %v", err)
 	}
-	if seqNo != 1903 {
-		t.Fatalf("seeded config seqno = %d, want 1903", seqNo)
+	if seqNo != 1 {
+		t.Fatalf("seeded config seqno = %d, want 1", seqNo)
 	}
 
 	number, dirty, err := schemaVersion(context.Background(), storage.db)

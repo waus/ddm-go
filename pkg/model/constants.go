@@ -21,11 +21,6 @@ const (
 )
 
 const (
-	ServerFlagNone       ServerFlags = 0
-	ServerFlagsDiscovery ServerFlags = 1 << iota
-)
-
-const (
 	blobStorageRootRetention = 10 * time.Minute
 	blobStorageGcInterval    = 5 * time.Second
 )

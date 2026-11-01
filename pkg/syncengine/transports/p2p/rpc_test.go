@@ -405,16 +405,26 @@ func waitForServerAddr(t *testing.T, server *Server) string {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		for _, addr := range server.addrs() {
+		addrs := serverAddrs(server)
+		for _, addr := range addrs {
 			if strings.Contains(addr, "/ip4/127.0.0.1/tcp/") {
 				return addr
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for libp2p server address: %v", server.addrs())
+			t.Fatalf("timed out waiting for libp2p server address: %v", addrs)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func serverAddrs(server *Server) []string {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if server.host == nil {
+		return nil
+	}
+	return fullP2PAddrs(server.host)
 }
 
 type testSyncSource struct {

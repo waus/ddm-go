@@ -26,7 +26,9 @@ CREATE TABLE IF NOT EXISTS branches (
 	max_expires_at INTEGER NOT NULL,
 	children_hashes BLOB NOT NULL
 );`
-	queryDeleteExpiredBlobs = `
+	querySetFileJournalModeMemory = `PRAGMA journal_mode=MEMORY;`
+	querySetFileTempStoreMemory   = `PRAGMA temp_store=MEMORY;`
+	queryDeleteExpiredBlobs       = `
 DELETE FROM blobs
 WHERE expires_at < ?;
 `

@@ -250,6 +250,55 @@ func TestParseAndValidateBlobRejectsExpiresTimeBeyondTTLLifetime(t *testing.T) {
 	}
 }
 
+func TestParseAndValidateBlobAllowsExpiresTimeAtTTLLifetime(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.May, 2, 10, 0, 0, 0, time.UTC)
+	blobPayload := mustMarshalBlobForTest(t, PowEnvelope{
+		Version:   PowEnvelopeVersionV1,
+		Algorithm: PowAlgorithmVDFRSA,
+		Object: mustMarshalEncryptedForTest(t, EncryptedMessage{
+			Version:      EncryptedMessageVersionV1,
+			TTL:          uint32(time.Hour / time.Second),
+			ExpiresTime:  uint32(now.Add(time.Hour).Unix()),
+			StreamNumber: 1,
+			Payload:      []byte("ciphertext"),
+		}),
+	})
+
+	_, _, err := parseAndValidateBlobAtTime(blobPayload, testBlobConfig(), now, func(_ [PowModulusSize]byte, _ []byte, _ uint64, _ [PowProofComponentSize]byte, _ [PowProofComponentSize]byte) (bool, error) {
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("parse and validate blob: %v", err)
+	}
+}
+
+func TestParseAndValidateBlobRejectsExpiresTimeOneSecondBeyondTTLLifetime(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, time.May, 2, 10, 0, 0, 0, time.UTC)
+	blobPayload := mustMarshalBlobForTest(t, PowEnvelope{
+		Version:   PowEnvelopeVersionV1,
+		Algorithm: PowAlgorithmVDFRSA,
+		Object: mustMarshalEncryptedForTest(t, EncryptedMessage{
+			Version:      EncryptedMessageVersionV1,
+			TTL:          uint32(time.Hour / time.Second),
+			ExpiresTime:  uint32(now.Add(time.Hour).Add(time.Second).Unix()),
+			StreamNumber: 1,
+			Payload:      []byte("ciphertext"),
+		}),
+	})
+
+	_, _, err := parseAndValidateBlobAtTime(blobPayload, testBlobConfig(), now, func(_ [PowModulusSize]byte, _ []byte, _ uint64, _ [PowProofComponentSize]byte, _ [PowProofComponentSize]byte) (bool, error) {
+		t.Fatal("verify must not be called")
+		return false, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "expires_time exceeds ttl-bound lifetime") {
+		t.Fatalf("expected ttl/expires mismatch error, got %v", err)
+	}
+}
+
 func TestParseAndValidateBlobRejectsOversizedEnvelope(t *testing.T) {
 	t.Parallel()
 

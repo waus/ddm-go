@@ -7,13 +7,8 @@ import (
 )
 
 type SyncSourceFlags uint32
-type ServerFlags uint32
 
 func (f SyncSourceFlags) Has(flag SyncSourceFlags) bool {
-	return f&flag == flag
-}
-
-func (f ServerFlags) Has(flag ServerFlags) bool {
 	return f&flag == flag
 }
 
@@ -30,8 +25,15 @@ type Server interface {
 	Start(ctx context.Context, source proto.Source) error
 	Stop(ctx context.Context)
 	ProtocolName() string
-	Flags() ServerFlags
+}
+
+type Transport interface {
+	ProtocolName() string
 	PeerMatch(id string) bool
 	CreatePeerSource(ctx context.Context, id string) (Source, error)
+}
+
+type PeerDiscoverer interface {
+	ProtocolName() string
 	DiscoverPeers(ctx context.Context) ([]string, error)
 }

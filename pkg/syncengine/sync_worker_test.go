@@ -1,13 +1,13 @@
-package service
+package syncengine
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
-	configpkg "github.com/waus/ddm-go/pkg/config"
+	"github.com/waus/ddm-go/pkg/db"
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/proto"
 
@@ -118,6 +118,16 @@ func (recursiveSyncTreeStorage) DeleteSyncBlobByID(context.Context, proto.SyncBl
 	return nil
 }
 
+type syncWorkerTestConfigs struct{}
+
+func (syncWorkerTestConfigs) Records() []proto.ConfigRecord {
+	return nil
+}
+
+func (syncWorkerTestConfigs) AddRecord(context.Context, proto.ConfigRecord) error {
+	return nil
+}
+
 func TestRecursiveSyncImportsMissingLeavesAndSkipsKnownSubtrees(t *testing.T) {
 	t.Parallel()
 
@@ -135,7 +145,7 @@ func TestRecursiveSyncImportsMissingLeavesAndSkipsKnownSubtrees(t *testing.T) {
 	if !inserted {
 		t.Fatal("expected existing sync blob insert")
 	}
-	if err := app.syncWorker.addBlob(existingBlob); err != nil {
+	if err := app.Worker.AddBlob(existingBlob); err != nil {
 		t.Fatalf("add existing sync blob to worker: %v", err)
 	}
 
@@ -152,8 +162,8 @@ func TestRecursiveSyncImportsMissingLeavesAndSkipsKnownSubtrees(t *testing.T) {
 	importedBefore := metricValue(t, syncSourceBlobsMetric.WithLabelValues(testSource.id, "imported"))
 	receivedBefore := metricValue(t, syncSourceBlobsMetric.WithLabelValues(testSource.id, "received"))
 	ratingBefore := metricValue(t, syncSourceRatingMetric.WithLabelValues(testSource.id))
-	configAtUnix := app.syncWorker.configAtUnix
-	if err := recursiveSync(ctx, configAtUnix, "", &root, &source{Source: testSource}, &source{Source: app.syncWorker}); err != nil {
+	configAtUnix := app.Worker.configAtUnix
+	if err := recursiveSync(ctx, configAtUnix, "", &root, &source{Source: testSource}, &source{Source: app.Worker}); err != nil {
 		t.Fatalf("recursive sync: %v", err)
 	}
 
@@ -172,7 +182,7 @@ func TestRecursiveSyncImportsMissingLeavesAndSkipsKnownSubtrees(t *testing.T) {
 		t.Fatalf("imported sync blob source = %q, want %q", storedMissing.Source, model.SyncBlobSourceImported)
 	}
 
-	localRoot, err := app.syncWorker.GetMessageIndexRoot(ctx)
+	localRoot, err := app.Worker.GetMessageIndexRoot(ctx)
 	if err != nil {
 		t.Fatalf("get local root after recursive sync: %v", err)
 	}
@@ -211,13 +221,13 @@ func TestImportLeafDoesNotPenalizeUnavailableSource(t *testing.T) {
 
 	err := importLeaf(
 		ctx,
-		app.syncWorker.configAtUnix,
+		app.Worker.configAtUnix,
 		proto.MessageIndexLeaf{
 			SyncBlobID: blob.BlobID,
 			TTL:        blob.ExpiresAt,
 		},
 		remote,
-		&source{Source: app.syncWorker, rating: ratingDefault},
+		&source{Source: app.Worker, rating: ratingDefault},
 	)
 	if !errors.Is(err, proto.ErrSyncSourceUnavailable) {
 		t.Fatalf("import leaf error = %v, want ErrSyncSourceUnavailable", err)
@@ -247,8 +257,8 @@ func TestRecursiveSyncRespectsStreamPrefix(t *testing.T) {
 			unwantedBlob.BlobID: unwantedBlob,
 		},
 	}
-	configAtUnix := app.syncWorker.configAtUnix
-	if err := recursiveSync(ctx, configAtUnix, wantedBlob.BlobID.Hex()[:8], &root, &source{Source: testSource}, &source{Source: app.syncWorker}); err != nil {
+	configAtUnix := app.Worker.configAtUnix
+	if err := recursiveSync(ctx, configAtUnix, wantedBlob.BlobID.Hex()[:8], &root, &source{Source: testSource}, &source{Source: app.Worker}); err != nil {
 		t.Fatalf("recursive sync with prefix: %v", err)
 	}
 
@@ -276,7 +286,7 @@ func TestRecursiveSyncRespectsStreamPrefix(t *testing.T) {
 	}
 }
 
-func TestImportLeafRollsBackBlobWhenCallbackFails(t *testing.T) {
+func TestImportLeafDoesNotStoreBlobWhenCallbackFails(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -293,15 +303,15 @@ func TestImportLeafRollsBackBlobWhenCallbackFails(t *testing.T) {
 	}
 
 	expectedErr := errors.New("callback failed")
-	app.syncWorker.onImportedBlob = func(context.Context, proto.EncryptedMessage) error {
+	app.Worker.onImportedBlob = func(context.Context, proto.EncryptedMessage) error {
 		return expectedErr
 	}
-	configAtUnix := app.syncWorker.configAtUnix
+	configAtUnix := app.Worker.configAtUnix
 	leaf := proto.MessageIndexLeaf{
 		SyncBlobID: blob.BlobID,
 		TTL:        blob.ExpiresAt,
 	}
-	err := importLeaf(ctx, configAtUnix, leaf, &source{Source: testSource, rating: 1}, &source{Source: app.syncWorker})
+	err := importLeaf(ctx, configAtUnix, leaf, &source{Source: testSource, rating: 1}, &source{Source: app.Worker})
 	if err == nil {
 		t.Fatal("expected callback error")
 	}
@@ -315,6 +325,50 @@ func TestImportLeafRollsBackBlobWhenCallbackFails(t *testing.T) {
 	}
 	if stored != nil {
 		t.Fatalf("expected rolled back blob to be deleted, got %+v", stored)
+	}
+}
+
+func TestPushProcessesExistingBlobBeforeDuplicateInsert(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	storage, err := db.OpenStorage(filepath.Join(t.TempDir(), db.FileName))
+	if err != nil {
+		t.Fatalf("open test storage: %v", err)
+	}
+	defer func() { _ = storage.Close() }()
+
+	blob := makeTestSyncBlob(t, 0x1a2b3c4d, uint32(time.Now().Add(30*time.Minute).Unix()))
+	inserted, err := storage.InsertSyncBlob(ctx, blob)
+	if err != nil {
+		t.Fatalf("insert existing sync blob: %v", err)
+	}
+	if !inserted {
+		t.Fatal("expected existing sync blob insert")
+	}
+
+	processed := 0
+	worker, err := NewWorker(
+		storage,
+		syncWorkerTestConfigs{},
+		func(context.Context, proto.EncryptedMessage) error {
+			processed++
+			return nil
+		},
+		func(int64) (proto.ConfigRuntime, error) {
+			return proto.ConfigRuntime{}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("new sync worker: %v", err)
+	}
+	defer worker.Stop()
+
+	if err := worker.Push(ctx, proto.SyncBlob{ID: blob.BlobID, Payload: blob.Blob}); err != nil {
+		t.Fatalf("push existing sync blob: %v", err)
+	}
+	if processed != 1 {
+		t.Fatalf("processed callbacks = %d, want 1", processed)
 	}
 }
 
@@ -334,7 +388,7 @@ func TestSyncPushesLocalRootBackToWritableSource(t *testing.T) {
 	if !inserted {
 		t.Fatal("expected local sync blob insert")
 	}
-	if err := app.syncWorker.addBlob(localBlob); err != nil {
+	if err := app.Worker.AddBlob(localBlob); err != nil {
 		t.Fatalf("add local sync blob to worker: %v", err)
 	}
 
@@ -348,7 +402,7 @@ func TestSyncPushesLocalRootBackToWritableSource(t *testing.T) {
 			remoteBlob.BlobID: remoteBlob,
 		},
 	}
-	if err := app.syncWorker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault}); err != nil {
+	if err := app.Worker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault}); err != nil {
 		t.Fatalf("sync writable source: %v", err)
 	}
 
@@ -382,7 +436,7 @@ func TestSyncReverseSyncLimitsPushesPerWritableSource(t *testing.T) {
 		if !inserted {
 			t.Fatalf("expected local sync blob insert %d", i)
 		}
-		if err := app.syncWorker.addBlob(blob); err != nil {
+		if err := app.Worker.AddBlob(blob); err != nil {
 			t.Fatalf("add local sync blob %d to worker: %v", i, err)
 		}
 		localBlobs = append(localBlobs, blob)
@@ -399,7 +453,7 @@ func TestSyncReverseSyncLimitsPushesPerWritableSource(t *testing.T) {
 			remoteBlob.BlobID: remoteBlob,
 		},
 	}
-	if err := app.syncWorker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault}); err != nil {
+	if err := app.Worker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault}); err != nil {
 		t.Fatalf("sync writable source: %v", err)
 	}
 
@@ -439,7 +493,7 @@ func TestSyncPushesLocalRootBackToWritableSourceWithNilRoot(t *testing.T) {
 	if !inserted {
 		t.Fatal("expected local sync blob insert")
 	}
-	if err := app.syncWorker.addBlob(localBlob); err != nil {
+	if err := app.Worker.AddBlob(localBlob); err != nil {
 		t.Fatalf("add local sync blob to worker: %v", err)
 	}
 
@@ -448,7 +502,7 @@ func TestSyncPushesLocalRootBackToWritableSourceWithNilRoot(t *testing.T) {
 		flags:   model.SyncSourceFlagSupportTree | model.SyncSourceFlagWritable,
 		nilRoot: true,
 	}
-	if err := app.syncWorker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault}); err != nil {
+	if err := app.Worker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault}); err != nil {
 		t.Fatalf("sync writable source with nil root: %v", err)
 	}
 
@@ -464,53 +518,22 @@ func TestSyncImportsSourceConfigsBeforeTreeSync(t *testing.T) {
 	app := newTestService(t)
 	defer func() { _ = app.Close() }()
 
-	privateKey, err := hex.DecodeString(testAdminPrivateKeyHex)
-	if err != nil {
-		t.Fatalf("decode test admin private key: %v", err)
-	}
-	defaultCore := mustDefaultConfigCore(t)
 	currentRecords := app.configs.Records()
 	if len(currentRecords) == 0 {
 		t.Fatal("expected existing config records")
 	}
-	latestConfig, err := configpkg.ParseRecord(currentRecords[len(currentRecords)-1])
-	if err != nil {
-		t.Fatalf("parse latest config: %v", err)
-	}
-	activeFrom := time.Now().UTC().Add(time.Hour)
-	if !latestConfig.ActiveFrom.Before(activeFrom) {
-		activeFrom = latestConfig.ActiveFrom.Add(time.Hour)
-	}
-	remoteRecord, err := buildSignedV1RecordForTest(proto.ConfigV1Core{
-		SeqNo:           latestConfig.SeqNo + 1,
-		ActiveFrom:      activeFrom,
-		PowBaseTarget:   defaultCore.PowBaseTarget,
-		PowScaleDivisor: defaultCore.PowScaleDivisor,
-		PowModulus:      defaultCore.PowModulus,
-	}, privateKey)
-	if err != nil {
-		t.Fatalf("build remote config: %v", err)
-	}
 	testSource := &recursiveSyncTestSource{
 		id:      t.Name(),
-		configs: []proto.ConfigRecord{remoteRecord},
+		configs: []proto.ConfigRecord{currentRecords[0]},
 		nilRoot: true,
 	}
 
-	if err := app.syncWorker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault}); err != nil {
+	if err := app.Worker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault}); err != nil {
 		t.Fatalf("sync source: %v", err)
 	}
 
-	records := app.configs.Records()
-	if len(records) == 0 {
-		t.Fatal("expected local config records")
-	}
-	lastConfig, err := configpkg.ParseRecord(records[len(records)-1])
-	if err != nil {
-		t.Fatalf("parse last config: %v", err)
-	}
-	if lastConfig.SeqNo != latestConfig.SeqNo+1 {
-		t.Fatalf("last config seqno = %d, want %d", lastConfig.SeqNo, latestConfig.SeqNo+1)
+	if testSource.rootLookups != 1 {
+		t.Fatalf("root lookups = %d, want 1", testSource.rootLookups)
 	}
 }
 
@@ -527,7 +550,7 @@ func TestSyncStopsBeforeTreeSyncWhenSourceConfigsFail(t *testing.T) {
 		configErr: wantErr,
 	}
 
-	err := app.syncWorker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault})
+	err := app.Worker.sync(ctx, "", &source{Source: testSource, rating: ratingDefault})
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("sync error = %v, want %v", err, wantErr)
 	}

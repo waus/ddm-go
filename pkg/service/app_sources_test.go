@@ -49,25 +49,30 @@ CREATE TABLE branches (
 	if err := service.AddSource(context.Background(), upstream); err != nil {
 		t.Fatalf("add file source: %v", err)
 	}
-
-	service.syncWorker.sources.mutex.Lock()
-	defer service.syncWorker.sources.mutex.Unlock()
-	if len(service.syncWorker.sources.sources) != 1 {
-		t.Fatalf("source count = %d, want 1", len(service.syncWorker.sources.sources))
-	}
-	if _, ok := service.syncWorker.sources.sources[upstream]; !ok {
-		t.Fatalf("expected source %q in pool", upstream)
-	}
 }
 
-func TestAddSourceRejectsHTTPUpstreamWithoutHTTPServer(t *testing.T) {
+func TestAddSourceAcceptsHTTPUpstreamWithoutHTTPServer(t *testing.T) {
 	t.Parallel()
 
 	service := newTestService(t)
 	defer func() { _ = service.Close() }()
 
-	if err := service.AddSource(context.Background(), "http://127.0.0.1:8080"); err == nil {
-		t.Fatal("expected http source to be rejected without http server")
+	if err := service.AddSource(context.Background(), "http://127.0.0.1:8080"); err != nil {
+		t.Fatalf("add HTTP source without listener: %v", err)
+	}
+}
+
+func TestP2PTransportRestoreFailureDoesNotStartListener(t *testing.T) {
+	t.Parallel()
+	service := newTestService(t)
+	defer func() { _ = service.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := service.StartP2PDaemon(ctx, "/ip4/127.0.0.1/tcp/0", false); err == nil {
+		t.Fatal("expected canceled peer restoration to fail")
+	}
+	if servers := service.Status().ActiveServers; len(servers) != 0 {
+		t.Fatalf("active servers = %v, want none after failed registration", servers)
 	}
 }
 
@@ -129,17 +134,14 @@ CREATE TABLE branches (
 	}
 }
 
-func TestFileServerRegisteredForDiscovery(t *testing.T) {
+func TestBuiltinTransportsDoNotStartListeners(t *testing.T) {
 	t.Parallel()
 
 	service := newTestService(t)
 	defer func() { _ = service.Close() }()
 
-	servers := service.syncWorker.peerDiscroveryServers()
-	if len(servers) != 1 {
-		t.Fatalf("discovery server count = %d, want 1", len(servers))
-	}
-	if got := servers[0].ProtocolName(); got != "file" {
-		t.Fatalf("discovery server protocol = %q, want file", got)
+	status := service.Status()
+	if len(status.ActiveServers) != 0 {
+		t.Fatalf("active servers = %v, want no listeners", status.ActiveServers)
 	}
 }

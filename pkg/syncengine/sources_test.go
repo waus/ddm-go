@@ -1,4 +1,4 @@
-package service
+package syncengine
 
 import (
 	"context"
@@ -71,35 +71,20 @@ func (s *testPeerStorage) DeletePeersLastOnlineBefore(_ context.Context, cutoff 
 	return 0, nil
 }
 
-type testRestoreServer struct {
+type testRestoreTransport struct {
 	prefix string
 }
 
-func (s *testRestoreServer) Start(context.Context, proto.Source) error {
-	return nil
-}
-
-func (s *testRestoreServer) Stop(context.Context) {
-}
-
-func (s *testRestoreServer) ProtocolName() string {
+func (s *testRestoreTransport) ProtocolName() string {
 	return "test"
 }
 
-func (s *testRestoreServer) Flags() model.ServerFlags {
-	return model.ServerFlagNone
-}
-
-func (s *testRestoreServer) PeerMatch(id string) bool {
+func (s *testRestoreTransport) PeerMatch(id string) bool {
 	return len(id) >= len(s.prefix) && id[:len(s.prefix)] == s.prefix
 }
 
-func (s *testRestoreServer) CreatePeerSource(_ context.Context, id string) (model.Source, error) {
+func (s *testRestoreTransport) CreatePeerSource(_ context.Context, id string) (model.Source, error) {
 	return &testPoolSource{id: id, flags: model.SyncSourceFlagSupportTree}, nil
-}
-
-func (s *testRestoreServer) DiscoverPeers(context.Context) ([]string, error) {
-	return nil, nil
 }
 
 func TestSourceRootSuccessMarksPeerForSave(t *testing.T) {
@@ -147,7 +132,7 @@ func TestSourceRootSuccessMarksPeerForSave(t *testing.T) {
 	}
 }
 
-func TestAddServerRestoresStoredPeerSources(t *testing.T) {
+func TestRegisterTransportRestoresStoredPeerSources(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -166,13 +151,13 @@ func TestAddServerRestoresStoredPeerSources(t *testing.T) {
 		t.Fatalf("upsert stored peer: %v", err)
 	}
 
-	if err := app.syncWorker.addServer(ctx, &testRestoreServer{prefix: "stored://"}); err != nil {
-		t.Fatalf("add restore server: %v", err)
+	if err := app.Worker.RegisterTransport(ctx, &testRestoreTransport{prefix: "stored://"}); err != nil {
+		t.Fatalf("register restore transport: %v", err)
 	}
 
-	app.syncWorker.sources.mutex.Lock()
-	restored := app.syncWorker.sources.sources[storedPeer.ID]
-	app.syncWorker.sources.mutex.Unlock()
+	app.Worker.sources.mutex.Lock()
+	restored := app.Worker.sources.sources[storedPeer.ID]
+	app.Worker.sources.mutex.Unlock()
 	if restored == nil {
 		t.Fatal("expected stored peer source to be restored")
 	}

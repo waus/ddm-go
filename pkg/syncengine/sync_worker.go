@@ -1,4 +1,4 @@
-package service
+package syncengine
 
 import (
 	"context"
@@ -11,40 +11,46 @@ import (
 	"github.com/waus/ddm-go/pkg/db"
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/proto"
-	filesource "github.com/waus/ddm-go/pkg/service/file"
+	filesource "github.com/waus/ddm-go/pkg/syncengine/transports/file"
+	httpsource "github.com/waus/ddm-go/pkg/syncengine/transports/http"
 )
 
-var _ proto.Source = (*syncWorker)(nil)
+var _ proto.Source = (*Worker)(nil)
 
-type importedBlobHandler func(ctx context.Context, encrypted proto.EncryptedMessage) error
+// ImportedBlobHandler processes an encrypted message before a received blob is stored.
+type ImportedBlobHandler func(ctx context.Context, encrypted proto.EncryptedMessage) error
 
-type configRecordsProvider interface {
+// ConfigRecordsProvider exposes local config records and imports remote records.
+type ConfigRecordsProvider interface {
 	Records() []proto.ConfigRecord
 	AddRecord(ctx context.Context, record proto.ConfigRecord) error
 }
 
-type syncWorker struct {
+// Worker maintains the local sync tree and exchanges blobs with configured sources.
+type Worker struct {
 	storage *db.Storage
-	configs configRecordsProvider
+	configs ConfigRecordsProvider
 
-	sources   *sourcesPool
-	servers   []model.Server
-	serversMu sync.Mutex
+	sources    *sourcesPool
+	servers    []model.Server
+	transports []model.Transport
+	serversMu  sync.Mutex
 
 	cancel     context.CancelFunc
 	subworkers []chan syncTask
 
 	pool           *model.BlobsTree
-	onImportedBlob importedBlobHandler
+	onImportedBlob ImportedBlobHandler
 	configAtUnix   func(int64) (proto.ConfigRuntime, error)
 }
 
-func newSyncSourceWorker(
+// NewWorker starts a sync worker backed by storage.
+func NewWorker(
 	storage *db.Storage,
-	configs configRecordsProvider,
-	onImportedBlob importedBlobHandler,
+	configs ConfigRecordsProvider,
+	onImportedBlob ImportedBlobHandler,
 	configAtUnix func(int64) (proto.ConfigRuntime, error),
-) (*syncWorker, error) {
+) (*Worker, error) {
 	if configAtUnix == nil {
 		panic("configAtUnix must not be nil")
 	}
@@ -54,7 +60,7 @@ func newSyncSourceWorker(
 	if configs == nil {
 		panic("configs must not be nil")
 	}
-	w := &syncWorker{
+	w := &Worker{
 		storage:        storage,
 		configs:        configs,
 		sources:        newSourcesPool(storage),
@@ -74,9 +80,11 @@ func newSyncSourceWorker(
 	for range syncWorkerCount {
 		w.subworkers = append(w.subworkers, w.syncSubworker(ctx))
 	}
-	if err := w.addServer(ctx, filesource.NewServer()); err != nil {
-		cancel()
-		return nil, err
+	for _, transport := range []model.Transport{filesource.Transport{}, httpsource.Transport{}} {
+		if err := w.RegisterTransport(ctx, transport); err != nil {
+			cancel()
+			return nil, err
+		}
 	}
 
 	go w.run(ctx, pool, preloadCount, w.subworkers)
@@ -84,7 +92,8 @@ func newSyncSourceWorker(
 	return w, nil
 }
 
-func (w *syncWorker) AddSource(ctx context.Context, raw string) error {
+// AddSource connects a peer source through one of the registered transports.
+func (w *Worker) AddSource(ctx context.Context, raw string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -93,18 +102,18 @@ func (w *syncWorker) AddSource(ctx context.Context, raw string) error {
 		return fmt.Errorf("sync source upstream must not be empty")
 	}
 
-	server := w.matchServer(raw)
-	if server == nil {
+	transport := w.matchTransport(raw)
+	if transport == nil {
 		return fmt.Errorf("unsupported sync source upstream: %s", raw)
 	}
-	source, err := server.CreatePeerSource(ctx, raw)
+	source, err := transport.CreatePeerSource(ctx, raw)
 	if err != nil {
 		return err
 	}
 	return w.addPeerSource(source)
 }
 
-func (w *syncWorker) addPeerSource(source model.Source) error {
+func (w *Worker) addPeerSource(source model.Source) error {
 	added, err := w.sources.Add(source)
 	if err != nil {
 		source.Stop()
@@ -117,14 +126,16 @@ func (w *syncWorker) addPeerSource(source model.Source) error {
 	return nil
 }
 
-func (w *syncWorker) Stop() {
+// Stop shuts down worker goroutines, transport servers, and peer sources.
+func (w *Worker) Stop() {
 	w.stopServers(context.Background())
 	w.cancel()
 	time.Sleep(100 * time.Millisecond)
 	w.sources.Close()
 }
 
-func (w *syncWorker) GetConfigs(ctx context.Context) ([]proto.ConfigRecord, error) {
+// GetConfigs returns local sync config records for remote peers.
+func (w *Worker) GetConfigs(ctx context.Context) ([]proto.ConfigRecord, error) {
 	records := w.configs.Records()
 	if len(records) == 0 {
 		return nil, fmt.Errorf("config table is empty")
@@ -133,7 +144,8 @@ func (w *syncWorker) GetConfigs(ctx context.Context) ([]proto.ConfigRecord, erro
 	return records, nil
 }
 
-func (w *syncWorker) GetSyncBlobs(ctx context.Context, ids []proto.SyncBlobID) ([]*proto.SyncBlob, error) {
+// GetSyncBlobs returns live local blobs by id, preserving result positions.
+func (w *Worker) GetSyncBlobs(ctx context.Context, ids []proto.SyncBlobID) ([]*proto.SyncBlob, error) {
 	results := make([]*proto.SyncBlob, len(ids))
 	now, err := nowUnixSeconds()
 	if err != nil {
@@ -156,7 +168,8 @@ func (w *syncWorker) GetSyncBlobs(ctx context.Context, ids []proto.SyncBlobID) (
 	return results, nil
 }
 
-func (w *syncWorker) GetMessageIndexRoot(_ context.Context) (*proto.MessageIndexNode, error) {
+// GetMessageIndexRoot returns the current local message index root.
+func (w *Worker) GetMessageIndexRoot(_ context.Context) (*proto.MessageIndexNode, error) {
 	pool, err := w.requirePool()
 	if err != nil {
 		return nil, err
@@ -166,7 +179,8 @@ func (w *syncWorker) GetMessageIndexRoot(_ context.Context) (*proto.MessageIndex
 	return &root.Node, nil
 }
 
-func (w *syncWorker) GetMessageIndexNode(_ context.Context, id proto.MessageIndexNodeID) (*proto.MessageIndexNode, error) {
+// GetMessageIndexNode returns a local message index node by hash.
+func (w *Worker) GetMessageIndexNode(_ context.Context, id proto.MessageIndexNodeID) (*proto.MessageIndexNode, error) {
 	pool, err := w.requirePool()
 	if err != nil {
 		return nil, err
@@ -179,7 +193,8 @@ func (w *syncWorker) GetMessageIndexNode(_ context.Context, id proto.MessageInde
 	return &node, nil
 }
 
-func (w *syncWorker) totalSyncedMessages() int {
+// TotalSyncedMessages returns the number of live blobs in the local sync tree.
+func (w *Worker) TotalSyncedMessages() int {
 	pool, err := w.requirePool()
 	if err != nil {
 		return 0
@@ -191,11 +206,12 @@ func (w *syncWorker) totalSyncedMessages() int {
 	return int(root.Node.Branch.ChildrenCount)
 }
 
-func (w *syncWorker) onlinePeerCountSince(cutoff time.Time) int {
+// OnlinePeerCountSince counts peers seen online at or after cutoff.
+func (w *Worker) OnlinePeerCountSince(cutoff time.Time) int {
 	return w.sources.onlineCountSince(cutoff)
 }
 
-func (w *syncWorker) buildPool(ctx context.Context) (*model.BlobsTree, int, error) {
+func (w *Worker) buildPool(ctx context.Context) (*model.BlobsTree, int, error) {
 	now, err := nowUnixSeconds()
 	if err != nil {
 		return nil, 0, err
@@ -226,7 +242,7 @@ func (w *syncWorker) buildPool(ctx context.Context) (*model.BlobsTree, int, erro
 	return model.NewBlobsTree(w.storage, preload), preloaded, nil
 }
 
-func (w *syncWorker) run(ctx context.Context, pool *model.BlobsTree, preloadCount int, subworkers []chan syncTask) {
+func (w *Worker) run(ctx context.Context, pool *model.BlobsTree, preloadCount int, subworkers []chan syncTask) {
 	logger := slog.With("component", "sync_worker")
 	logger.Info("worker started", "preloaded_blobs", preloadCount)
 	ticker := time.NewTicker(time.Second * 5)
@@ -271,7 +287,8 @@ func (w *syncWorker) run(ctx context.Context, pool *model.BlobsTree, preloadCoun
 	}
 }
 
-func (w *syncWorker) addBlob(blob model.SyncBlob) error {
+// AddBlob inserts an already-stored blob into the local message index.
+func (w *Worker) AddBlob(blob model.SyncBlob) error {
 	if blob.ExpiresAt <= uint32(time.Now().Unix()) {
 		return nil
 	}
@@ -284,7 +301,7 @@ func (w *syncWorker) addBlob(blob model.SyncBlob) error {
 	return err
 }
 
-func (w *syncWorker) requirePool() (*model.BlobsTree, error) {
+func (w *Worker) requirePool() (*model.BlobsTree, error) {
 	if w.pool == nil {
 		return nil, proto.ErrSyncSourceUnavailable
 	}
@@ -296,7 +313,7 @@ type syncTask struct {
 	s      *source
 }
 
-func (w *syncWorker) syncSubworker(ctx context.Context) chan syncTask {
+func (w *Worker) syncSubworker(ctx context.Context) chan syncTask {
 	c := make(chan syncTask)
 	go func() {
 		for {
@@ -319,7 +336,7 @@ func (w *syncWorker) syncSubworker(ctx context.Context) chan syncTask {
 	return c
 }
 
-func (w *syncWorker) sync(ctx context.Context, prefix string, s *source) error {
+func (w *Worker) sync(ctx context.Context, prefix string, s *source) error {
 	startedAt := time.Now()
 	result := "unsupported"
 	defer func() {
@@ -370,15 +387,18 @@ func (w *syncWorker) sync(ctx context.Context, prefix string, s *source) error {
 	return err
 }
 
-func (w *syncWorker) ID() string {
+// ID returns the local source id.
+func (w *Worker) ID() string {
 	return "local"
 }
 
-func (w *syncWorker) Flags() model.SyncSourceFlags {
+// Flags returns the local source capabilities.
+func (w *Worker) Flags() model.SyncSourceFlags {
 	return model.SyncSourceFlagSupportTree | model.SyncSourceFlagWritable
 }
 
-func (w *syncWorker) DiscoverPeers(context.Context) ([]string, error) {
+// DiscoverPeers is a no-op for the local source.
+func (w *Worker) DiscoverPeers(context.Context) ([]string, error) {
 	return nil, nil
 }
 
@@ -571,7 +591,8 @@ func importLeaf(ctx context.Context, configAtUnix func(int64) (proto.ConfigRunti
 	return nil
 }
 
-func (w *syncWorker) Push(ctx context.Context, blob proto.SyncBlob) error {
+// Push imports a blob received from a remote source.
+func (w *Worker) Push(ctx context.Context, blob proto.SyncBlob) error {
 	encrypted := proto.MustParseBlob(blob.Payload)
 	imported := model.SyncBlob{
 		BlobID:    blob.ID,
@@ -579,24 +600,16 @@ func (w *syncWorker) Push(ctx context.Context, blob proto.SyncBlob) error {
 		Source:    model.SyncBlobSourceImported,
 		ExpiresAt: encrypted.ExpiresTime,
 	}
+	if err := w.onImportedBlob(ctx, encrypted); err != nil { //onImportedBlob can't be nil because it is checked in constructor
+		return fmt.Errorf("process imported sync blob %s callback: %w", imported.BlobID.Hex(), err)
+	}
+
 	inserted, err := w.storage.InsertSyncBlob(ctx, imported)
 	if !inserted || err != nil {
 		return err
 	}
 
-	if err = w.onImportedBlob(ctx, encrypted); err != nil { //onImportedBlob can't be nil because it is checked in constructor
-		if rollbackErr := w.storage.DeleteSyncBlobByID(ctx, imported.BlobID); rollbackErr != nil {
-			return fmt.Errorf(
-				"process imported sync blob %s callback: %w (rollback failed: %v)",
-				imported.BlobID.Hex(),
-				err,
-				rollbackErr,
-			)
-		}
-		return fmt.Errorf("process imported sync blob %s callback: %w", imported.BlobID.Hex(), err)
-	}
-
-	return w.addBlob(imported)
+	return w.AddBlob(imported)
 }
 
 func syncPrefixMatchesLeaf(syncPrefix string, id proto.SyncBlobID) bool {

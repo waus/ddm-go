@@ -97,28 +97,20 @@ func TestDiscoveryPeerPoolCapsAddressesPerPeer(t *testing.T) {
 }
 
 func TestFilterPublicDiscoveryAddrsRejectsPrivateLoopbackAndDNS(t *testing.T) {
-	addrs := []ma.Multiaddr{
-		ma.StringCast("/ip4/127.0.0.1/tcp/4001"),
-		ma.StringCast("/ip4/10.0.0.7/tcp/4001"),
-		ma.StringCast("/ip4/8.8.8.8/tcp/4001"),
-		ma.StringCast("/dns4/localhost/tcp/4001"),
-		ma.StringCast("/dns4/example.com/tcp/4001"),
+	if isPublicDiscoveryAddr(ma.StringCast("/ip4/127.0.0.1/tcp/4001")) {
+		t.Fatal("loopback addr must not be public")
 	}
-	filtered := filterPublicDiscoveryAddrs(addrs)
-	if containsMultiaddr(filtered, "/ip4/127.0.0.1/tcp/4001") {
-		t.Fatalf("loopback addr must be filtered out: %v", filtered)
+	if isPublicDiscoveryAddr(ma.StringCast("/ip4/10.0.0.7/tcp/4001")) {
+		t.Fatal("private addr must not be public")
 	}
-	if containsMultiaddr(filtered, "/ip4/10.0.0.7/tcp/4001") {
-		t.Fatalf("private addr must be filtered out: %v", filtered)
+	if isPublicDiscoveryAddr(ma.StringCast("/dns4/localhost/tcp/4001")) {
+		t.Fatal("localhost dns addr must not be public")
 	}
-	if containsMultiaddr(filtered, "/dns4/localhost/tcp/4001") {
-		t.Fatalf("localhost dns addr must be filtered out: %v", filtered)
+	if !isPublicDiscoveryAddr(ma.StringCast("/ip4/8.8.8.8/tcp/4001")) {
+		t.Fatal("public ipv4 addr must be public")
 	}
-	if !containsMultiaddr(filtered, "/ip4/8.8.8.8/tcp/4001") {
-		t.Fatalf("public ipv4 addr must remain: %v", filtered)
-	}
-	if containsMultiaddr(filtered, "/dns4/example.com/tcp/4001") {
-		t.Fatalf("dns addr must be filtered out to avoid private-network bypass: %v", filtered)
+	if isPublicDiscoveryAddr(ma.StringCast("/dns4/example.com/tcp/4001")) {
+		t.Fatal("dns addr must not be public to avoid private-network bypass")
 	}
 }
 

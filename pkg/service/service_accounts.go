@@ -34,7 +34,7 @@ func (a *App) CreateAccountWithPolicy(ctx context.Context, accountName string, p
 	if err != nil {
 		return nil, err
 	}
-	account, err := a.storage.CreateAccount(ctx, model.Account{
+	account, err := a.accountManager.CreateAccount(ctx, model.Account{
 		Name:       accountName,
 		Address:    address.String(),
 		PublicKey:  publicKey,
@@ -53,7 +53,7 @@ func (a *App) CreateAccountWithPolicy(ctx context.Context, accountName string, p
 
 // ListAccounts returns local accounts.
 func (a *App) ListAccounts(ctx context.Context) ([]model.Account, error) {
-	return a.storage.ListAccounts(ctx)
+	return a.accountManager.ListAccounts(), nil
 }
 
 func (a *App) GetAccountOverview(ctx context.Context, account model.Account) (AccountOverview, error) {
@@ -117,11 +117,8 @@ func (a *App) requireLocalAccount(ctx context.Context, address string) (*model.A
 	if address == "" {
 		return nil, fmt.Errorf("account address must not be empty")
 	}
-	account, err := a.storage.GetAccountByAddress(ctx, address)
-	if err != nil {
-		return nil, err
-	}
-	if account == nil {
+	account, ok := a.accountManager.AccountByAddress(address)
+	if !ok {
 		return nil, fmt.Errorf("account address %q not found in local db", address)
 	}
 	return account, nil

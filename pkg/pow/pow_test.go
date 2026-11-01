@@ -71,6 +71,17 @@ func TestScaleDifficultyKeepsMinimumOne(t *testing.T) {
 	}
 }
 
+func TestScaleDifficultyKeepsMinimumOneForZeroRawScore(t *testing.T) {
+	t.Parallel()
+
+	for _, divisor := range []uint64{0, 1, 1000} {
+		got := ScaleDifficulty(0, divisor)
+		if got != 1 {
+			t.Fatalf("ScaleDifficulty(0, %d) = %d, want 1", divisor, got)
+		}
+	}
+}
+
 func TestCalculateDifficultyAppliesScaleDivisor(t *testing.T) {
 	t.Parallel()
 

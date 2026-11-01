@@ -13,6 +13,7 @@ import (
 	"github.com/waus/ddm-go/pkg/db"
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/pow"
+	"github.com/waus/ddm-go/pkg/syncengine"
 
 	"github.com/google/uuid"
 )
@@ -35,13 +36,14 @@ type Status struct {
 
 // App is the high-level API used by the CLI and TUI.
 type App struct {
-	storage     *db.Storage
-	syncWorker  *syncWorker
-	cancel      context.CancelFunc
-	powWorker   *pow.PowWorker
-	outboxQueue chan uuid.UUID
-	publishMu   sync.Mutex
-	configs     *configpkg.ConfigManager
+	storage        *db.Storage
+	accountManager *accountManager
+	syncWorker     *syncengine.Worker
+	cancel         context.CancelFunc
+	powWorker      *pow.PowWorker
+	outboxQueue    chan uuid.UUID
+	publishMu      sync.Mutex
+	configs        *configpkg.ConfigManager
 }
 
 // NewApp opens storage in the given workdir and ensures schema exists.
@@ -78,7 +80,13 @@ func NewApp(workdir string) (*App, error) {
 		return nil, err
 	}
 	service.configs = configs
-	service.syncWorker, err = newSyncSourceWorker(storage, configs, service.processImportedEncryptedMessage, service.configs.ConfigAtUnix)
+	accounts, err := newAccountManager(ctx, storage)
+	if err != nil {
+		_ = storage.Close()
+		return nil, err
+	}
+	service.accountManager = accounts
+	service.syncWorker, err = syncengine.NewWorker(storage, configs, service.processImportedEncryptedMessage, service.configs.ConfigAtUnix)
 	if err != nil {
 		_ = storage.Close()
 		return nil, err
@@ -110,9 +118,9 @@ func (a *App) Status() Status {
 	now := time.Now().UTC()
 	return Status{
 		PoW:                 a.powWorker.Status(),
-		ActiveServers:       a.syncWorker.activeServerProtocols(),
-		TotalSyncedMessages: a.syncWorker.totalSyncedMessages(),
-		ActivePeers:         a.syncWorker.onlinePeerCountSince(now.Add(-statusActivePeerWindow)),
-		AllKnownPeers:       a.syncWorker.onlinePeerCountSince(now.Add(-statusKnownPeerWindow)),
+		ActiveServers:       a.syncWorker.ActiveServerProtocols(),
+		TotalSyncedMessages: a.syncWorker.TotalSyncedMessages(),
+		ActivePeers:         a.syncWorker.OnlinePeerCountSince(now.Add(-statusActivePeerWindow)),
+		AllKnownPeers:       a.syncWorker.OnlinePeerCountSince(now.Add(-statusKnownPeerWindow)),
 	}
 }

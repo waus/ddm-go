@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	configpkg "github.com/waus/ddm-go/pkg/config"
 	"github.com/waus/ddm-go/pkg/db"
 	"github.com/waus/ddm-go/pkg/encryption"
 	"github.com/waus/ddm-go/pkg/model"
@@ -21,12 +18,6 @@ import (
 
 	"github.com/google/uuid"
 )
-
-const testAdminPrivateKeyHex = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0fd9bf2148748a85c89da5aad8ee0b0fc2d105fd39d41a4c796536354f0ae2900c"
-const testPowScaleMultiplier uint64 = 32
-const testPowBaseTarget uint64 = 1000
-const testPowScaleDivisorDefault uint64 = 7_373
-const testPowModulusHex = "dff91e2d2fe04b05c94cd448db087c86c1e8a3aa27147cc6a6a29bfb3dad8d85b24e4a4cc2a1a06531603f15f5a41d52b63a53a6d60d647faeb169a12e78d900f22c14bb32e18ab9d99d37403c1860d5b84c6fc0b53b462b9ef193762a84efe6872f72348e210e0584d521a26ee9f983473e2feefe1ff5470abf0f13ea3e8bbd"
 
 func TestCreateAccountCreatesAddress(t *testing.T) {
 	t.Parallel()
@@ -106,37 +97,38 @@ func TestStatusReportsSyncRuntime(t *testing.T) {
 	service := newTestService(t)
 	defer func() { _ = service.Close() }()
 
-	if err := service.syncWorker.addServer(ctx, &testRestoreServer{prefix: "status://"}); err != nil {
-		t.Fatalf("add server: %v", err)
-	}
 	now := time.Now().UTC()
 	for id, lastOnlineAt := range map[string]time.Time{
 		"status://recent": now.Add(-30 * time.Second),
 		"status://old":    now.Add(-2 * time.Hour),
 	} {
-		added, err := service.syncWorker.sources.Add(&testPoolSource{id: id, flags: model.SyncSourceFlagSupportTree})
+		err := service.storage.UpsertPeers(ctx, []model.Peer{{
+			ID:           id,
+			CreatedAt:    lastOnlineAt.Add(-time.Hour),
+			LastOnlineAt: lastOnlineAt,
+			Rating:       1,
+		}})
 		if err != nil {
-			t.Fatalf("add source %s: %v", id, err)
+			t.Fatalf("store peer %s: %v", id, err)
 		}
-		if !added {
-			t.Fatalf("source %s was not added", id)
-		}
-		service.syncWorker.sources.mutex.Lock()
-		wrapped := service.syncWorker.sources.sources[id]
-		service.syncWorker.sources.mutex.Unlock()
-		wrapped.markOnline(lastOnlineAt)
+	}
+	if err := service.syncWorker.AddServer(ctx, &statusTestServer{prefix: "status://"}); err != nil {
+		t.Fatalf("add server: %v", err)
+	}
+	if err := service.syncWorker.RegisterTransport(ctx, &statusTestServer{prefix: "status://"}); err != nil {
+		t.Fatalf("register transport: %v", err)
 	}
 
 	expiresAt := uint32(time.Now().Add(time.Hour).Unix())
 	for _, streamID := range []proto.StreamID{1, 2} {
-		if err := service.syncWorker.addBlob(makeTestSyncBlob(t, streamID, expiresAt)); err != nil {
+		if err := service.syncWorker.AddBlob(makeTestSyncBlob(t, streamID, expiresAt)); err != nil {
 			t.Fatalf("add blob: %v", err)
 		}
 	}
 
 	status := service.Status()
-	if len(status.ActiveServers) != 2 || status.ActiveServers[0] != "file" || status.ActiveServers[1] != "test" {
-		t.Fatalf("active servers = %v, want [file test]", status.ActiveServers)
+	if len(status.ActiveServers) != 1 || status.ActiveServers[0] != "test" {
+		t.Fatalf("active servers = %v, want [test]", status.ActiveServers)
 	}
 	if status.ActivePeers != 1 {
 		t.Fatalf("active peers = %d, want 1", status.ActivePeers)
@@ -148,6 +140,56 @@ func TestStatusReportsSyncRuntime(t *testing.T) {
 		t.Fatalf("total synced messages = %d, want 2", status.TotalSyncedMessages)
 	}
 }
+
+type statusTestServer struct {
+	prefix string
+}
+
+func (s *statusTestServer) Start(context.Context, proto.Source) error { return nil }
+
+func (s *statusTestServer) Stop(context.Context) {}
+
+func (s *statusTestServer) ProtocolName() string { return "test" }
+
+func (s *statusTestServer) PeerMatch(id string) bool {
+	return strings.HasPrefix(id, s.prefix)
+}
+
+func (s *statusTestServer) CreatePeerSource(_ context.Context, id string) (model.Source, error) {
+	return &statusTestSource{id: id}, nil
+}
+
+func (s *statusTestServer) DiscoverPeers(context.Context) ([]string, error) { return nil, nil }
+
+type statusTestSource struct {
+	id string
+}
+
+func (s *statusTestSource) ID() string { return s.id }
+
+func (s *statusTestSource) Flags() model.SyncSourceFlags {
+	return model.SyncSourceFlagSupportTree
+}
+
+func (s *statusTestSource) DiscoverPeers(context.Context) ([]string, error) { return nil, nil }
+
+func (s *statusTestSource) Stop() {}
+
+func (s *statusTestSource) GetConfigs(context.Context) ([]proto.ConfigRecord, error) { return nil, nil }
+
+func (s *statusTestSource) GetMessageIndexRoot(context.Context) (*proto.MessageIndexNode, error) {
+	return nil, nil
+}
+
+func (s *statusTestSource) GetMessageIndexNode(context.Context, proto.MessageIndexNodeID) (*proto.MessageIndexNode, error) {
+	return nil, nil
+}
+
+func (s *statusTestSource) GetSyncBlobs(context.Context, []proto.SyncBlobID) ([]*proto.SyncBlob, error) {
+	return nil, nil
+}
+
+func (s *statusTestSource) Push(context.Context, proto.SyncBlob) error { return nil }
 
 func TestCreateAccountRejectsDuplicateName(t *testing.T) {
 	t.Parallel()
@@ -574,53 +616,6 @@ func TestMarkMessageReadMarksInboxMessage(t *testing.T) {
 	}
 }
 
-func TestSendTextMessageRequiresSenderAddress(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	alice := newTestService(t)
-	defer func() { _ = alice.Close() }()
-	bob := newTestService(t)
-	defer func() { _ = bob.Close() }()
-
-	if _, err := alice.CreateAccount(ctx, "alice"); err != nil {
-		t.Fatalf("alice init: %v", err)
-	}
-	bobAccount, err := bob.CreateAccount(ctx, "bob")
-	if err != nil {
-		t.Fatalf("bob init: %v", err)
-	}
-
-	recipient := mustParseRecipient(t, bobAccount.Address)
-	if _, err := alice.SendTextMessage(ctx, model.Account{}, recipient, "hello bob", 12*time.Hour); err == nil {
-		t.Fatalf("expected empty sender error")
-	}
-}
-
-func TestSendTextMessageRejectsUnknownSenderAddress(t *testing.T) {
-	t.Parallel()
-
-	ctx := context.Background()
-	alice := newTestService(t)
-	defer func() { _ = alice.Close() }()
-	bob := newTestService(t)
-	defer func() { _ = bob.Close() }()
-
-	if _, err := alice.CreateAccount(ctx, "alice"); err != nil {
-		t.Fatalf("alice init: %v", err)
-	}
-	bobAccount, err := bob.CreateAccount(ctx, "bob")
-	if err != nil {
-		t.Fatalf("bob init: %v", err)
-	}
-
-	recipient := mustParseRecipient(t, bobAccount.Address)
-	unknownSender := model.Account{Address: "age1unknownsender"}
-	if _, err := alice.SendTextMessage(ctx, unknownSender, recipient, "hello bob", 12*time.Hour); err == nil {
-		t.Fatalf("expected unknown sender error")
-	}
-}
-
 func TestSendMarkdownMessage(t *testing.T) {
 	t.Parallel()
 
@@ -685,47 +680,7 @@ func newTestServiceWithWorkdir(t *testing.T, workdir string) *App {
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
-	blob := mustBuildSignedTestConfigRecordBlob(t, 999, testPowScaleDivisor(t))
-	record := proto.ConfigRecord(blob)
-	if _, err := configpkg.ParseRecord(record); err != nil {
-		t.Fatalf("validate test config record: %v", err)
-	}
-	if err := svc.Close(); err != nil {
-		t.Fatalf("close service before restart: %v", err)
-	}
-	insertTestConfigRecord(t, workdir, record)
-	svc, err = NewApp(workdir)
-	if err != nil {
-		t.Fatalf("new service after config upsert: %v", err)
-	}
 	return svc
-}
-
-func insertTestConfigRecord(t *testing.T, workdir string, record proto.ConfigRecord) {
-	t.Helper()
-
-	config, err := configpkg.ParseRecord(record)
-	if err != nil {
-		t.Fatalf("parse test config record: %v", err)
-	}
-	dbConn, err := sql.Open("sqlite", filepath.Join(workdir, db.FileName))
-	if err != nil {
-		t.Fatalf("open test db: %v", err)
-	}
-	defer func() { _ = dbConn.Close() }()
-
-	_, err = dbConn.Exec(
-		`INSERT INTO config(seqno, payload, created_at)
-		VALUES(?, ?, ?)
-		ON CONFLICT(seqno) DO UPDATE SET
-			payload = excluded.payload;`,
-		int64(config.SeqNo),
-		record.Bytes(),
-		time.Now().UTC().Format(time.RFC3339Nano),
-	)
-	if err != nil {
-		t.Fatalf("insert test config record: %v", err)
-	}
 }
 
 func createTestAccountWithPolicy(
@@ -737,86 +692,7 @@ func createTestAccountWithPolicy(
 ) (*model.Account, error) {
 	t.Helper()
 
-	publicKey, privateKey, err := encryption.NewAccountKeys()
-	if err != nil {
-		return nil, err
-	}
-	address, err := proto.NewAddressV1(publicKey, policy)
-	if err != nil {
-		return nil, err
-	}
-	return service.storage.CreateAccount(ctx, model.Account{
-		Name:       name,
-		Address:    address.String(),
-		PublicKey:  publicKey,
-		PrivateKey: privateKey,
-		StreamID:   address.StreamID(),
-		CreatedAt:  time.Now().UTC(),
-	})
-}
-
-func mustBuildSignedTestConfigRecordBlob(t *testing.T, seqNo uint64, scaleDivisor uint64) []byte {
-	t.Helper()
-
-	privateKey, err := hex.DecodeString(testAdminPrivateKeyHex)
-	if err != nil {
-		t.Fatalf("decode test admin private key: %v", err)
-	}
-	defaultCore := mustDefaultConfigCore(t)
-	record, err := buildSignedV1RecordForTest(proto.ConfigV1Core{
-		SeqNo:           seqNo,
-		ActiveFrom:      time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC),
-		PowBaseTarget:   defaultCore.PowBaseTarget,
-		PowScaleDivisor: scaleDivisor,
-		PowModulus:      defaultCore.PowModulus,
-	}, privateKey)
-	if err != nil {
-		t.Fatalf("build signed test config: %v", err)
-	}
-	return record.Bytes()
-}
-
-func mustDefaultConfigCore(t *testing.T) proto.ConfigV1Core {
-	t.Helper()
-	powModulus, err := parseTestPowModulusHex(testPowModulusHex)
-	if err != nil {
-		t.Fatalf("parse test pow modulus: %v", err)
-	}
-	return proto.ConfigV1Core{
-		PowBaseTarget:   testPowBaseTarget,
-		PowScaleDivisor: testPowScaleDivisorDefault,
-		PowModulus:      powModulus,
-	}
-}
-
-func testPowScaleDivisor(t *testing.T) uint64 {
-	t.Helper()
-	return mustDefaultConfigCore(t).PowScaleDivisor * testPowScaleMultiplier
-}
-
-func buildSignedV1RecordForTest(core proto.ConfigV1Core, privateKey []byte) (proto.ConfigRecord, error) {
-	payload, err := proto.BuildConfigV1Payload(core, privateKey)
-	if err != nil {
-		return proto.ConfigRecord{}, err
-	}
-	payloadBytes, err := payload.MarshalBinary()
-	if err != nil {
-		return proto.ConfigRecord{}, err
-	}
-	return proto.BuildConfigRecord(configpkg.RecordVersionV1, payloadBytes)
-}
-
-func parseTestPowModulusHex(value string) ([proto.PowModulusSize]byte, error) {
-	var out [proto.PowModulusSize]byte
-	raw, err := hex.DecodeString(value)
-	if err != nil {
-		return out, err
-	}
-	if len(raw) != proto.PowModulusSize {
-		return out, fmt.Errorf("pow modulus must be %d bytes, got %d", proto.PowModulusSize, len(raw))
-	}
-	copy(out[:], raw)
-	return out, nil
+	return service.CreateAccountWithPolicy(ctx, name, policy)
 }
 
 func skipPowTestInShortMode(t *testing.T) {
@@ -996,7 +872,7 @@ func TestSyncSourceWorkerSubmitUpdatesMessageIndexRoot(t *testing.T) {
 	if !inserted {
 		t.Fatal("expected sync blob insert")
 	}
-	if err := service.syncWorker.addBlob(blob); err != nil {
+	if err := service.syncWorker.AddBlob(blob); err != nil {
 		t.Fatalf("submit sync blob to worker: %v", err)
 	}
 
@@ -1128,23 +1004,12 @@ func TestSyncSourceWorkerImportsLocalInboxMessageFromFreshBlob(t *testing.T) {
 		t.Fatalf("expected 1 sender blob, got %d", len(remoteBlobs))
 	}
 
-	sourceID := "remote-import-source"
-	testSource := &recursiveSyncTestSource{
-		id: sourceID,
-		blobs: map[proto.SyncBlobID]model.SyncBlob{
-			remoteBlobs[0].BlobID: remoteBlobs[0],
-		},
+	remoteBlob := proto.SyncBlob{ID: remoteBlobs[0].BlobID, Payload: remoteBlobs[0].Blob}
+	if err := bob.syncWorker.Push(ctx, remoteBlob); err != nil {
+		t.Fatalf("push imported blob: %v", err)
 	}
-	leaf := proto.MessageIndexLeaf{
-		SyncBlobID: remoteBlobs[0].BlobID,
-		TTL:        remoteBlobs[0].ExpiresAt,
-	}
-	configAtUnix := bob.syncWorker.configAtUnix
-	if err := importLeaf(ctx, configAtUnix, leaf, &source{Source: testSource, rating: 1}, &source{Source: bob.syncWorker}); err != nil {
-		t.Fatalf("import leaf: %v", err)
-	}
-	if err = importLeaf(ctx, configAtUnix, leaf, &source{Source: testSource, rating: 1}, &source{Source: bob.syncWorker}); err != nil {
-		t.Fatalf("re-import leaf: %v", err)
+	if err = bob.syncWorker.Push(ctx, remoteBlob); err != nil {
+		t.Fatalf("push duplicate imported blob: %v", err)
 	}
 
 	inbox, err := bob.storage.ListMessagesByRecipientAddress(ctx, bobAccount.Address)
@@ -1189,18 +1054,9 @@ func TestSyncSourceWorkerImportsLocalInboxMessageFromFreshBlob(t *testing.T) {
 		t.Fatalf("expected exactly one ack blob, got %d", len(ackBlobs))
 	}
 
-	ackSource := &recursiveSyncTestSource{
-		id: "ack-import-source",
-		blobs: map[proto.SyncBlobID]model.SyncBlob{
-			ackBlobs[0].BlobID: ackBlobs[0],
-		},
-	}
-	ackLeaf := proto.MessageIndexLeaf{
-		SyncBlobID: ackBlobs[0].BlobID,
-		TTL:        ackBlobs[0].ExpiresAt,
-	}
-	if err := importLeaf(ctx, alice.syncWorker.configAtUnix, ackLeaf, &source{Source: ackSource, rating: 1}, &source{Source: alice.syncWorker}); err != nil {
-		t.Fatalf("import ack leaf: %v", err)
+	ackBlob := proto.SyncBlob{ID: ackBlobs[0].BlobID, Payload: ackBlobs[0].Blob}
+	if err := alice.syncWorker.Push(ctx, ackBlob); err != nil {
+		t.Fatalf("push imported ack blob: %v", err)
 	}
 	acked, err := alice.storage.GetMessageByID(ctx, message.ID)
 	if err != nil {

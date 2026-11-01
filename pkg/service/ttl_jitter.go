@@ -35,7 +35,8 @@ func deriveAckJitteredTTLWith(
 	if baseTTL <= 0 {
 		baseTTL = time.Second
 	}
-	ackTTL := addRandomTTLJitterWith(baseTTL, ttlDraw)
+	ttlJitter := randomDurationJitterWith(baseTTL, ttlJitterDivisor, ttlDraw)
+	ackTTL := addDurationClamp(baseTTL, ttlJitter)
 	if ackTTL <= 0 {
 		ackTTL = time.Second
 	}
@@ -44,10 +45,11 @@ func deriveAckJitteredTTLWith(
 	if baseExpiresTTL <= 0 {
 		baseExpiresTTL = time.Second
 	}
-	ackExpiresTTL := addRandomDurationJitterWith(baseExpiresTTL, expiresJitterDivisor, expiresDraw)
-	if ackExpiresTTL > ackTTL {
-		ackExpiresTTL = ackTTL
+	maxExpiresJitter := ackTTL - baseExpiresTTL
+	if maxExpiresJitter > ttlJitter {
+		maxExpiresJitter = ttlJitter
 	}
+	ackExpiresTTL := addDurationClamp(baseExpiresTTL, randomDurationJitterUpTo(maxExpiresJitter, expiresDraw))
 	ackTTLSeconds := int64(ackTTL / time.Second)
 	if ackTTLSeconds <= 0 {
 		ackTTLSeconds = 1
@@ -60,11 +62,9 @@ func deriveJitteredTTLsWith(
 	ttlDraw func(max time.Duration) (time.Duration, error),
 	expiresDraw func(max time.Duration) (time.Duration, error),
 ) (time.Duration, time.Duration) {
-	powTTL := addRandomTTLJitterWith(base, ttlDraw)
-	expiresTTL := addRandomDurationJitterWith(base, expiresJitterDivisor, expiresDraw)
-	if expiresTTL > powTTL {
-		expiresTTL = powTTL
-	}
+	ttlJitter := randomDurationJitterWith(base, ttlJitterDivisor, ttlDraw)
+	powTTL := addDurationClamp(base, ttlJitter)
+	expiresTTL := addDurationClamp(base, randomDurationJitterUpTo(ttlJitter, expiresDraw))
 	return powTTL, expiresTTL
 }
 
@@ -72,33 +72,47 @@ func addRandomTTLJitterWith(
 	base time.Duration,
 	draw func(max time.Duration) (time.Duration, error),
 ) time.Duration {
-	return addRandomDurationJitterWith(base, ttlJitterDivisor, draw)
+	return addDurationClamp(base, randomDurationJitterWith(base, ttlJitterDivisor, draw))
 }
 
-func addRandomDurationJitterWith(
+func randomDurationJitterWith(
 	base time.Duration,
 	divisor time.Duration,
 	draw func(max time.Duration) (time.Duration, error),
 ) time.Duration {
 	if base <= 0 {
-		return base
+		return 0
 	}
 	if divisor <= 0 {
-		return base
+		return 0
 	}
 	maxJitter := base / divisor
+	return randomDurationJitterUpTo(maxJitter, draw)
+}
+
+func randomDurationJitterUpTo(
+	maxJitter time.Duration,
+	draw func(max time.Duration) (time.Duration, error),
+) time.Duration {
 	if maxJitter <= 0 {
-		return base
+		return 0
 	}
 	jitter, err := draw(maxJitter)
 	if err != nil {
-		return base
+		return 0
 	}
 	if jitter < 0 {
 		jitter = 0
 	}
 	if jitter > maxJitter {
 		jitter = maxJitter
+	}
+	return jitter
+}
+
+func addDurationClamp(base time.Duration, jitter time.Duration) time.Duration {
+	if base <= 0 {
+		return base
 	}
 	if base > maxTimeDuration-jitter {
 		return maxTimeDuration

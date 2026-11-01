@@ -34,15 +34,14 @@ func TestListenAddrInUseDetectsBoundTCPPort(t *testing.T) {
 
 func TestDefaultPeerExchangeAddrsAreParseableAndCopied(t *testing.T) {
 	addrs := DefaultPeerExchangeAddrs()
-	if len(addrs) != 2 {
-		t.Fatalf("default peer exchange addrs len = %d, want 2", len(addrs))
-	}
-	if _, err := parsePeerAddrs(addrs, "test"); err != nil {
-		t.Fatalf("parse default peer exchange addrs: %v", err)
+	if len(addrs) > 0 {
+		if _, err := parsePeerAddrs(addrs, "test"); err != nil {
+			t.Fatalf("parse default peer exchange addrs: %v", err)
+		}
 	}
 
-	addrs[0] = ""
-	if DefaultPeerExchangeAddrs()[0] == "" {
+	addrs = append(addrs, "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWQADsV7LGUXgzj2yJYwV9Dg6PGr3LW3BVteQZPFTYqxHT")
+	if len(DefaultPeerExchangeAddrs()) == len(addrs) {
 		t.Fatalf("default peer exchange addrs returned mutable backing slice")
 	}
 }

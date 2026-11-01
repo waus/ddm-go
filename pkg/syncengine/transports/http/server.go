@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/proto"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -156,22 +155,6 @@ func (s *Server) Stop(context.Context) {
 
 func (s *Server) ProtocolName() string {
 	return ProtocolName
-}
-
-func (s *Server) Flags() model.ServerFlags {
-	return model.ServerFlagNone
-}
-
-func (s *Server) PeerMatch(id string) bool {
-	return strings.HasPrefix(id, "http://") || strings.HasPrefix(id, "https://")
-}
-
-func (s *Server) CreatePeerSource(_ context.Context, id string) (model.Source, error) {
-	return NewSyncSourceClient(id)
-}
-
-func (s *Server) DiscoverPeers(context.Context) ([]string, error) {
-	return nil, nil
 }
 
 func (s *Server) Run(ctx context.Context, addr string) error {

@@ -61,10 +61,6 @@ func (s *Server) ProtocolName() string {
 	return ProtocolName
 }
 
-func (s *Server) Flags() model.ServerFlags {
-	return model.ServerFlagsDiscovery
-}
-
 func (s *Server) PeerMatch(id string) bool {
 	_, _, err := parseSyncSourceUpstream(id)
 	return err == nil
