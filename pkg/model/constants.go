@@ -14,15 +14,15 @@ const (
 
 const (
 	SyncSourceFlagNone        SyncSourceFlags = 0
-	SyncSourceFlagSupportTree SyncSourceFlags = 1 << iota
+	SyncSourceFlagSupportTree SyncSourceFlags = 1 << (iota - 1)
 	SyncSourceFlagSupportStreaming
 	SyncSourceFlagSupportPeerExchange
 	SyncSourceFlagWritable
+	SyncSourceFlagRouted
 )
 
 const (
 	blobStorageRootRetention = 10 * time.Minute
-	blobStorageGcInterval    = 5 * time.Second
 )
 
 const (

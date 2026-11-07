@@ -106,6 +106,10 @@ func TestSyncSourceP2PRoundTrip(t *testing.T) {
 		t.Fatalf("expected second blob result to be nil")
 	}
 
+	state, stateErr := client.GetSyncState(context.Background())
+	if stateErr != nil || len(state.Coverage) != 1 || state.Coverage[0] != "" || state.Root == nil {
+		t.Fatalf("sync state: %+v %v", state, stateErr)
+	}
 	loadedRoot, err := client.GetMessageIndexRoot(context.Background())
 	if err != nil {
 		t.Fatalf("get root: %v", err)

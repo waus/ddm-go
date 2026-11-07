@@ -10,8 +10,6 @@ import (
 
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/proto"
-
-	"github.com/libp2p/go-libp2p/core/peer"
 )
 
 type source struct {
@@ -154,12 +152,10 @@ func (p *sourcesPool) peerExchangeSources() []model.Source {
 }
 
 func peerExchangeSourceKey(source model.Source) string {
-	id := source.ID()
-	info, err := peer.AddrInfoFromString(id)
-	if err == nil && info.ID != "" {
-		return "p2p:" + info.ID.String()
+	if identity, ok := source.(interface{ PeerExchangeKey() string }); ok {
+		return identity.PeerExchangeKey()
 	}
-	return "source:" + id
+	return "source:" + source.ID()
 }
 
 func (p *sourcesPool) onlineCountSince(cutoff time.Time) int {

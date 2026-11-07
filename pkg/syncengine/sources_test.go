@@ -10,10 +10,18 @@ import (
 )
 
 type testPoolSource struct {
-	id      string
-	flags   model.SyncSourceFlags
-	root    *proto.MessageIndexNode
-	stopped bool
+	id          string
+	exchangeKey string
+	flags       model.SyncSourceFlags
+	root        *proto.MessageIndexNode
+	stopped     bool
+}
+
+func (s *testPoolSource) PeerExchangeKey() string {
+	if s.exchangeKey != "" {
+		return s.exchangeKey
+	}
+	return "source:" + s.id
 }
 
 func (s *testPoolSource) ID() string {
@@ -218,17 +226,19 @@ func TestGetActiveDropsNeverOnlineSourcesAfterStartupWindow(t *testing.T) {
 	}
 }
 
-func TestPeerExchangeSourcesDeduplicateP2PPeerID(t *testing.T) {
+func TestPeerExchangeSourcesDeduplicateTransportIdentity(t *testing.T) {
 	t.Parallel()
 
 	pool := newSourcesPool(nil)
 	first := &testPoolSource{
-		id:    "/ip4/203.0.113.10/tcp/23708/p2p/12D3KooWExJJD1k9TbazGNBgPWBnkV3doDhbUu4hgnKzSwjKsroA",
-		flags: model.SyncSourceFlagSupportPeerExchange,
+		id:          "/ip4/203.0.113.10/tcp/23708/p2p/12D3KooWExJJD1k9TbazGNBgPWBnkV3doDhbUu4hgnKzSwjKsroA",
+		flags:       model.SyncSourceFlagSupportPeerExchange,
+		exchangeKey: "p2p:12D3KooWExJJD1k9TbazGNBgPWBnkV3doDhbUu4hgnKzSwjKsroA",
 	}
 	second := &testPoolSource{
-		id:    "/ip4/203.0.113.11/tcp/23708/p2p/12D3KooWExJJD1k9TbazGNBgPWBnkV3doDhbUu4hgnKzSwjKsroA",
-		flags: model.SyncSourceFlagSupportPeerExchange,
+		id:          "/ip4/203.0.113.11/tcp/23708/p2p/12D3KooWExJJD1k9TbazGNBgPWBnkV3doDhbUu4hgnKzSwjKsroA",
+		flags:       model.SyncSourceFlagSupportPeerExchange,
+		exchangeKey: "p2p:12D3KooWExJJD1k9TbazGNBgPWBnkV3doDhbUu4hgnKzSwjKsroA",
 	}
 	other := &testPoolSource{
 		id:    "custom://peer",

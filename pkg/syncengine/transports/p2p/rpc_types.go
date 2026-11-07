@@ -28,13 +28,14 @@ type rpcRequest struct {
 }
 
 type rpcResponse struct {
-	_       struct{} `cbor:",toarray"`
-	Status  uint8
-	Error   string
-	Peers   []string
-	Configs [][]byte
-	Blobs   []rpcBlobResult
-	Node    *rpcMessageIndexNode
+	_        struct{} `cbor:",toarray"`
+	Status   uint8
+	Error    string
+	Peers    []string
+	Configs  [][]byte
+	Blobs    []rpcBlobResult
+	Node     *rpcMessageIndexNode
+	Coverage []string
 }
 
 type rpcBlobResult struct {

@@ -115,6 +115,23 @@ func (s *Server) handleRequest(ctx context.Context, caller peer.ID, callerAddr m
 			response.Blobs = append(response.Blobs, item)
 		}
 		return response
+	case RPCMethodGetState:
+		state, err := proto.ReadSyncState(ctx, s.source)
+		if err != nil {
+			return rpcResponseFromError(err)
+		}
+		response := rpcResponse{Status: rpcStatusOK, Coverage: make([]string, 0, len(state.Coverage))}
+		for _, p := range state.Coverage {
+			response.Coverage = append(response.Coverage, string(p))
+		}
+		if state.Root != nil {
+			node, err := messageIndexNodeToWire(*state.Root)
+			if err != nil {
+				return rpcResponseFromError(err)
+			}
+			response.Node = &node
+		}
+		return response
 	case rpcMethodGetRoot:
 		s.upsertRequestingPeer(caller, callerAddr)
 		node, err := s.source.GetMessageIndexRoot(ctx)

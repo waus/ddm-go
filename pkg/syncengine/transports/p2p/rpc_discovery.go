@@ -18,9 +18,14 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	ma "github.com/multiformats/go-multiaddr"
 	mh "github.com/multiformats/go-multihash"
+	"github.com/waus/ddm-go/pkg/model"
+	"github.com/waus/ddm-go/pkg/proto"
 )
 
 func (s *Server) peerDiscovery(ctx context.Context) ([]peer.AddrInfo, error) {
+	return s.findProviders(ctx, peerDiscoveryKey)
+}
+func (s *Server) findProviders(ctx context.Context, namespace string) ([]peer.AddrInfo, error) {
 	s.mu.Lock()
 	h := s.host
 	disco := s.disco
@@ -35,7 +40,7 @@ func (s *Server) peerDiscovery(ctx context.Context) ([]peer.AddrInfo, error) {
 
 	discoveryCtx, cancel := context.WithTimeout(ctx, peerDiscoveryRequestTimeout)
 	defer cancel()
-	peers, err := disco.FindPeers(discoveryCtx, peerDiscoveryKey)
+	peers, err := disco.FindPeers(discoveryCtx, namespace)
 	if err != nil {
 		p2pDHTFindPeersMetric.WithLabelValues("error").Inc()
 		logger.Debug("libp2p peer discovery find peers failed", "error", err)
@@ -118,6 +123,19 @@ func (s *Server) advertisePeerDiscovery(ctx context.Context) error {
 	if err := kad.Provide(ctx, discoveryCID, true); err != nil {
 		p2pDHTAdvertiseMetric.WithLabelValues("error").Inc()
 		return fmt.Errorf("advertise key: %w", err)
+	}
+	state, err := proto.ReadSyncState(ctx, s.source)
+	if err != nil {
+		return err
+	}
+	for _, prefix := range state.Coverage {
+		key, err := discoveryNamespaceCID(hashDiscoveryNamespace(ShardDiscoveryNamespace + string(prefix)))
+		if err != nil {
+			return err
+		}
+		if err = kad.Provide(ctx, key, true); err != nil {
+			return err
+		}
 	}
 	p2pDHTAdvertiseMetric.WithLabelValues("ok").Inc()
 	return nil
@@ -424,4 +442,48 @@ func isLocalDiscoveryIP(ip net.IP) bool {
 	}
 	ipAddr = ipAddr.Unmap()
 	return ipAddr.IsLoopback() || ipAddr.IsPrivate()
+}
+
+func (s *Server) FindShardPeers(ctx context.Context, stream proto.StreamID) ([]model.Source, error) {
+	ctx, cancel := context.WithTimeout(ctx, ShardDiscoveryTimeout)
+	defer cancel()
+	type result struct {
+		peers []peer.AddrInfo
+		err   error
+	}
+	results := make(chan result, 9)
+	for depth := 0; depth <= 8; depth++ {
+		go func(depth int) {
+			peers, err := s.findProviders(ctx, hashDiscoveryNamespace(ShardDiscoveryNamespace+stream.Hex()[:depth]))
+			results <- result{peers, err}
+		}(depth)
+	}
+	seen := map[peer.ID]bool{}
+	var out []model.Source
+	var lastErr error
+	for range 9 {
+		r := <-results
+		if r.err != nil {
+			lastErr = r.err
+		}
+		for _, info := range r.peers {
+			if seen[info.ID] {
+				continue
+			}
+			seen[info.ID] = true
+			addrs, err := peer.AddrInfoToP2pAddrs(&info)
+			if err != nil || len(addrs) == 0 {
+				continue
+			}
+			client, err := s.newP2PClient(addrs[0].String())
+			if err != nil {
+				continue
+			}
+			out = append(out, client)
+		}
+	}
+	if len(out) > 0 {
+		return out, nil
+	}
+	return out, lastErr
 }

@@ -46,6 +46,11 @@ func TestSyncSourceHTTPHandlerServesHexJSON(t *testing.T) {
 		t.Fatalf("decode config record hex: %v", err)
 	}
 
+	var state StateResponse
+	runSyncSourceHTTPRequest(t, handler, http.MethodGet, "/state", http.StatusOK, &state)
+	if len(state.Coverage) != 1 || state.Coverage[0] != "" || state.Root == nil {
+		t.Fatalf("sync state: %+v", state)
+	}
 	var rootResponse RootResponse
 	runSyncSourceHTTPRequest(t, handler, http.MethodGet, "/root", http.StatusOK, &rootResponse)
 	if rootResponse.Root == nil {

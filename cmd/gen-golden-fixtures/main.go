@@ -36,13 +36,14 @@ type rpcRequestFixture struct {
 }
 
 type rpcResponseFixture struct {
-	_       struct{} `cbor:",toarray"`
-	Status  uint8
-	Error   string
-	Peers   []string
-	Configs []rpcConfigRecordFixture
-	Blobs   []rpcBlobResultFixture
-	Node    *rpcMessageIndexNodeFixture
+	_        struct{} `cbor:",toarray"`
+	Status   uint8
+	Error    string
+	Peers    []string
+	Configs  []rpcConfigRecordFixture
+	Blobs    []rpcBlobResultFixture
+	Node     *rpcMessageIndexNodeFixture
+	Coverage []string
 }
 
 type rpcConfigRecordFixture struct {

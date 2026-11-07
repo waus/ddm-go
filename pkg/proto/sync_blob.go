@@ -24,9 +24,7 @@ func DeriveSyncBlobID(streamID StreamID, blobPayload []byte) SyncBlobID {
 // ParseAndValidateBlob decodes a serialized sync blob, validates the current
 // wire format, and verifies PoW against the supplied runtime config.
 func ParseAndValidateBlob(blobPayload []byte, currentConfig ConfigRuntime) (SyncBlobID, EncryptedMessage, error) {
-	return parseAndValidateBlobAt(blobPayload, currentConfig, nowUnixSeconds(), func(modulus [PowModulusSize]byte, input []byte, difficulty uint64, y [PowProofComponentSize]byte, pi [PowProofComponentSize]byte) (bool, error) {
-		return pow.Verify(modulus, input, difficulty, y, pi)
-	})
+	return parseAndValidateBlobAt(blobPayload, currentConfig, nowUnixSeconds(), pow.Verify)
 }
 
 func MustParseBlob(blobPayload []byte) EncryptedMessage {
@@ -38,9 +36,7 @@ func MustParseBlob(blobPayload []byte) EncryptedMessage {
 }
 
 func ParseAndValidateBlobAtUnix(blobPayload []byte, currentConfig ConfigRuntime, currentTime uint32) (SyncBlobID, EncryptedMessage, error) {
-	return parseAndValidateBlobAt(blobPayload, currentConfig, currentTime, func(modulus [PowModulusSize]byte, input []byte, difficulty uint64, y [PowProofComponentSize]byte, pi [PowProofComponentSize]byte) (bool, error) {
-		return pow.Verify(modulus, input, difficulty, y, pi)
-	})
+	return parseAndValidateBlobAt(blobPayload, currentConfig, currentTime, pow.Verify)
 }
 
 func ParseBlob(blobPayload []byte) (EncryptedMessage, error) {
@@ -113,11 +109,11 @@ func parseAndValidateBlobAt(
 	if len(encrypted.Payload) == 0 {
 		return SyncBlobID{}, EncryptedMessage{}, fmt.Errorf("encrypted payload must not be empty")
 	}
-	if encrypted.TTL == 0 {
-		return SyncBlobID{}, EncryptedMessage{}, fmt.Errorf("encrypted ttl must be positive")
+	if _, err := BlobCreatedAtUnix(encrypted); err != nil {
+		return SyncBlobID{}, EncryptedMessage{}, err
 	}
-	if encrypted.ExpiresTime < currentTime {
-		return SyncBlobID{}, EncryptedMessage{}, fmt.Errorf("encrypted messages is expired")
+	if encrypted.ExpiresTime <= currentTime {
+		return SyncBlobID{}, EncryptedMessage{}, ErrSyncBlobExpired
 	}
 	maxExpiresAt := uint64(currentTime) + uint64(encrypted.TTL)
 	if uint64(encrypted.ExpiresTime) > maxExpiresAt {

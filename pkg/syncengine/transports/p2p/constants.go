@@ -89,3 +89,8 @@ var (
 		"/ip4/104.211.114.82/tcp/4001/p2p/QmSoLnSGccFuZQJzRadHn95W2CrSFmZuTdDWP8HXaHca9z",
 	}, defaultPeerExchangeAddrs...)
 )
+
+const RPCMethodGetState uint8 = 7
+const ShardDiscoveryNamespace = "ddm/shard/"
+
+const ShardDiscoveryTimeout = 60 * time.Second

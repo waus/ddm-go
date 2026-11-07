@@ -402,3 +402,19 @@ func messageIndexNodeFromHTTP(response MessageIndexNodeResponse) (proto.MessageI
 		return proto.MessageIndexNode{}, fmt.Errorf("message index node has no variant")
 	}
 }
+
+func (c *SyncSourceClient) GetSyncState(ctx context.Context) (proto.SyncState, error) {
+	response := StateResponse{}
+	if err := c.doRequestJSON(ctx, http.MethodGet, "/state", nil, &response); err != nil {
+		return proto.SyncState{}, err
+	}
+	state := proto.SyncState{Coverage: response.Coverage}
+	if response.Root != nil {
+		root, err := messageIndexNodeFromHTTP(*response.Root)
+		if err != nil {
+			return state, err
+		}
+		state.Root = &root
+	}
+	return state, state.Validate()
+}

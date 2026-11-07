@@ -37,3 +37,8 @@ type PeerDiscoverer interface {
 	ProtocolName() string
 	DiscoverPeers(ctx context.Context) ([]string, error)
 }
+
+// ShardDiscovery locates peers maintaining a stream range.
+type ShardDiscovery interface {
+	FindShardPeers(context.Context, proto.StreamID) ([]Source, error)
+}

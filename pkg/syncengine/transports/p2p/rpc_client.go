@@ -74,8 +74,13 @@ func (c *P2PClient) ID() string {
 	return c.id
 }
 
+// PeerExchangeKey groups transport addresses belonging to the same peer.
+func (c *P2PClient) PeerExchangeKey() string {
+	return "p2p:" + c.peer.ID.String()
+}
+
 func (c *P2PClient) Flags() model.SyncSourceFlags {
-	return model.SyncSourceFlagSupportTree | model.SyncSourceFlagSupportPeerExchange | model.SyncSourceFlagWritable
+	return model.SyncSourceFlagRouted | model.SyncSourceFlagSupportTree | model.SyncSourceFlagSupportPeerExchange | model.SyncSourceFlagWritable
 }
 
 func (c *P2PClient) DiscoverPeers(ctx context.Context) ([]string, error) {
@@ -327,4 +332,27 @@ func (c *P2PClient) request(ctx context.Context, request rpcRequest) (rpcRespons
 	default:
 		return rpcResponse{}, fmt.Errorf("%w: rpc failed: %s", proto.ErrSyncSourceRequestFailed, response.Error)
 	}
+}
+
+func (c *P2PClient) GetSyncState(ctx context.Context) (proto.SyncState, error) {
+	response, err := c.request(ctx, rpcRequest{Method: RPCMethodGetState})
+	if err != nil {
+		return proto.SyncState{}, err
+	}
+	state := proto.SyncState{Coverage: make([]proto.StreamPrefix, 0, len(response.Coverage))}
+	for _, raw := range response.Coverage {
+		prefix, err := proto.ParseStreamPrefix(raw)
+		if err != nil {
+			return state, fmt.Errorf("%w: %v", proto.ErrSyncSourceInvalidResponse, err)
+		}
+		state.Coverage = append(state.Coverage, prefix)
+	}
+	if response.Node != nil {
+		node, err := messageIndexNodeFromWire(*response.Node)
+		if err != nil {
+			return state, err
+		}
+		state.Root = &node
+	}
+	return state, state.Validate()
 }

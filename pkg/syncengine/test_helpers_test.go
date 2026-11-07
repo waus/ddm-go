@@ -34,7 +34,22 @@ func newTestService(t *testing.T) *testApp {
 		storage,
 		configs,
 		func(context.Context, proto.EncryptedMessage) error { return nil },
-		configs.ConfigAtUnix,
+		func(payload []byte) (proto.SyncBlobID, proto.EncryptedMessage, error) {
+			encrypted, err := proto.ParseBlob(payload)
+			if err != nil {
+				return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
+			}
+			at, err := proto.BlobCreatedAtUnix(encrypted)
+			if err != nil {
+				return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
+			}
+			cfg, err := configs.ConfigAtUnix(int64(at))
+			if err != nil {
+				return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
+			}
+			return proto.ParseAndValidateBlob(payload, cfg)
+		},
+		NewShardPolicy(TargetShardLeaves, nil),
 	)
 	if err != nil {
 		_ = storage.Close()

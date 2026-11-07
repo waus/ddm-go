@@ -7,14 +7,9 @@ import (
 	"strings"
 )
 
-// Source exposes the baseline pull-based synchronization contract.
-//
-// The baseline model has exactly one data source and one data receiver.
-// Continuous streaming and other non-standard synchronization modes are out of
-// scope for this interface.
+// Source exchanges config records, blobs, and hash-addressed index nodes.
 type Source interface {
-	// GetConfigs returns all config records that are active now or may
-	// become active in the future. Results must be ordered by ascending seqno.
+	// GetConfigs returns the retained signed config timeline, ordered by seqno.
 	//
 	// Returned records cross a trust boundary and must be validated before use.
 	GetConfigs(ctx context.Context) ([]ConfigRecord, error)
@@ -29,14 +24,11 @@ type Source interface {
 	GetMessageIndexRoot(ctx context.Context) (*MessageIndexNode, error)
 
 	// GetMessageIndexNode loads one message-index node by its structural
-	// reference hash. todo: check what every implementation return nil, nil for not found
+	// reference hash. Missing nodes are represented by nil.
 	GetMessageIndexNode(ctx context.Context, id MessageIndexNodeID) (*MessageIndexNode, error)
 
 	// Push sends a sync blob to the source.
 	Push(ctx context.Context, blob SyncBlob) error
-
-	//// NewBlobs returns a stream of new blobs
-	//NewBlobs(ctx context.Context) (<-chan *SyncBlob, error)
 }
 
 // SyncBlobID is a typed sync-blob identifier.

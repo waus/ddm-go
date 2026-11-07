@@ -112,12 +112,6 @@ func (s *recursiveSyncTestSource) Push(ctx context.Context, blob proto.SyncBlob)
 	return nil
 }
 
-type recursiveSyncTreeStorage struct{}
-
-func (recursiveSyncTreeStorage) DeleteSyncBlobByID(context.Context, proto.SyncBlobID) error {
-	return nil
-}
-
 type syncWorkerTestConfigs struct{}
 
 func (syncWorkerTestConfigs) Records() []proto.ConfigRecord {
@@ -162,8 +156,8 @@ func TestRecursiveSyncImportsMissingLeavesAndSkipsKnownSubtrees(t *testing.T) {
 	importedBefore := metricValue(t, syncSourceBlobsMetric.WithLabelValues(testSource.id, "imported"))
 	receivedBefore := metricValue(t, syncSourceBlobsMetric.WithLabelValues(testSource.id, "received"))
 	ratingBefore := metricValue(t, syncSourceRatingMetric.WithLabelValues(testSource.id))
-	configAtUnix := app.Worker.configAtUnix
-	if err := recursiveSync(ctx, configAtUnix, "", &root, &source{Source: testSource}, &source{Source: app.Worker}); err != nil {
+	validateBlob := app.Worker.validateBlob
+	if err := recursiveSync(ctx, validateBlob, "", &root, &source{Source: testSource}, &source{Source: app.Worker}, nil); err != nil {
 		t.Fatalf("recursive sync: %v", err)
 	}
 
@@ -221,7 +215,7 @@ func TestImportLeafDoesNotPenalizeUnavailableSource(t *testing.T) {
 
 	err := importLeaf(
 		ctx,
-		app.Worker.configAtUnix,
+		app.Worker.validateBlob,
 		proto.MessageIndexLeaf{
 			SyncBlobID: blob.BlobID,
 			TTL:        blob.ExpiresAt,
@@ -257,16 +251,16 @@ func TestRecursiveSyncRespectsStreamPrefix(t *testing.T) {
 			unwantedBlob.BlobID: unwantedBlob,
 		},
 	}
-	configAtUnix := app.Worker.configAtUnix
-	if err := recursiveSync(ctx, configAtUnix, wantedBlob.BlobID.Hex()[:8], &root, &source{Source: testSource}, &source{Source: app.Worker}); err != nil {
+	validateBlob := app.Worker.validateBlob
+	if err := recursiveSync(ctx, validateBlob, wantedBlob.BlobID.Hex()[:8], &root, &source{Source: testSource}, &source{Source: app.Worker}, nil); err != nil {
 		t.Fatalf("recursive sync with prefix: %v", err)
 	}
 
 	if len(testSource.blobLookups) != 1 || testSource.blobLookups[0] != wantedBlob.BlobID {
 		t.Fatalf("blob lookups = %v, want only %s", testSource.blobLookups, wantedBlob.BlobID.Hex())
 	}
-	if len(testSource.nodeLookups) != 1 {
-		t.Fatalf("node lookups len = %d, want 1", len(testSource.nodeLookups))
+	if len(testSource.nodeLookups) != 2 {
+		t.Fatalf("node lookups len = %d, want 2 direct children for metadata validation", len(testSource.nodeLookups))
 	}
 
 	storedWanted, err := app.storage.GetSyncBlobByID(ctx, wantedBlob.BlobID)
@@ -306,12 +300,12 @@ func TestImportLeafDoesNotStoreBlobWhenCallbackFails(t *testing.T) {
 	app.Worker.onImportedBlob = func(context.Context, proto.EncryptedMessage) error {
 		return expectedErr
 	}
-	configAtUnix := app.Worker.configAtUnix
+	validateBlob := app.Worker.validateBlob
 	leaf := proto.MessageIndexLeaf{
 		SyncBlobID: blob.BlobID,
 		TTL:        blob.ExpiresAt,
 	}
-	err := importLeaf(ctx, configAtUnix, leaf, &source{Source: testSource, rating: 1}, &source{Source: app.Worker})
+	err := importLeaf(ctx, validateBlob, leaf, &source{Source: testSource, rating: 1}, &source{Source: app.Worker})
 	if err == nil {
 		t.Fatal("expected callback error")
 	}
@@ -355,9 +349,11 @@ func TestPushProcessesExistingBlobBeforeDuplicateInsert(t *testing.T) {
 			processed++
 			return nil
 		},
-		func(int64) (proto.ConfigRuntime, error) {
-			return proto.ConfigRuntime{}, nil
+		func(payload []byte) (proto.SyncBlobID, proto.EncryptedMessage, error) {
+			encrypted, err := proto.ParseBlob(payload)
+			return proto.DeriveSyncBlobID(encrypted.StreamNumber, payload), encrypted, err
 		},
+		NewShardPolicy(TargetShardLeaves, nil),
 	)
 	if err != nil {
 		t.Fatalf("new sync worker: %v", err)
@@ -418,7 +414,7 @@ func TestSyncPushesLocalRootBackToWritableSource(t *testing.T) {
 	}
 }
 
-func TestSyncReverseSyncLimitsPushesPerWritableSource(t *testing.T) {
+func TestSyncFixedSourceReceivesAllLocalBlobs(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -426,8 +422,8 @@ func TestSyncReverseSyncLimitsPushesPerWritableSource(t *testing.T) {
 	defer func() { _ = app.Close() }()
 
 	expiresAt := uint32(time.Now().Add(30 * time.Minute).Unix())
-	localBlobs := make([]model.SyncBlob, 0, reverseSyncPushLimit+1)
-	for i := range reverseSyncPushLimit + 1 {
+	localBlobs := make([]model.SyncBlob, 0, 6)
+	for i := range 6 {
 		blob := makeTestSyncBlob(t, proto.StreamID(0x31000000+i), expiresAt)
 		inserted, err := app.storage.InsertSyncBlob(ctx, blob)
 		if err != nil {
@@ -457,8 +453,8 @@ func TestSyncReverseSyncLimitsPushesPerWritableSource(t *testing.T) {
 		t.Fatalf("sync writable source: %v", err)
 	}
 
-	if len(testSource.pushed) != reverseSyncPushLimit {
-		t.Fatalf("pushed blob count = %d, want %d (%v)", len(testSource.pushed), reverseSyncPushLimit, testSource.pushed)
+	if len(testSource.pushed) != len(localBlobs) {
+		t.Fatalf("pushed blob count = %d, want %d (%v)", len(testSource.pushed), len(localBlobs), testSource.pushed)
 	}
 	pushed := make(map[proto.SyncBlobID]struct{}, len(testSource.pushed))
 	for _, id := range testSource.pushed {
@@ -571,8 +567,7 @@ func buildRecursiveSyncTree(t *testing.T, blobs []model.SyncBlob) (proto.Message
 	}
 	close(preload)
 
-	tree := model.NewBlobsTree(recursiveSyncTreeStorage{}, preload)
-	defer tree.Close()
+	tree := model.NewBlobsTree(preload)
 
 	root := tree.LatestRoot().Node
 	nodes := make(map[proto.MessageIndexNodeID]proto.MessageIndexNode)
@@ -624,5 +619,57 @@ func metricValue(t *testing.T, metric prometheus.Metric) float64 {
 	default:
 		t.Fatalf("unsupported metric snapshot: %+v", snapshot)
 		return 0
+	}
+}
+
+func TestRecursiveSyncChecksMetadataBeforeUsingIt(t *testing.T) {
+	ctx := context.Background()
+	app := newTestService(t)
+	defer app.Close()
+	blob := makeTestSyncBlob(t, 0x12345678, uint32(time.Now().Unix())+600)
+	root, nodes := buildRecursiveSyncTree(t, []model.SyncBlob{blob})
+	hash := root.Hash()
+	root.Branch.ChildrenCount++
+	if root.Hash() != hash {
+		t.Fatal("metadata must preserve the protocol hash")
+	}
+	remote := &recursiveSyncTestSource{id: t.Name(), root: root, nodes: nodes}
+	err := recursiveSync(ctx, app.Worker.validateBlob, "", &root, &source{Source: remote}, &source{Source: app.Worker}, nil)
+	if !errors.Is(err, proto.ErrSyncSourceInvalidResponse) {
+		t.Fatalf("want invalid metadata, got %v", err)
+	}
+}
+
+func TestRecursiveSyncReportsCollectedSnapshotAsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	app := newTestService(t)
+	defer app.Close()
+	blob := makeTestSyncBlob(t, 0x12345678, uint32(time.Now().Unix())+600)
+	root, _ := buildRecursiveSyncTree(t, []model.SyncBlob{blob})
+	remote := &recursiveSyncTestSource{id: t.Name(), root: root}
+	err := recursiveSync(ctx, app.Worker.validateBlob, "", &root, &source{Source: remote}, &source{Source: app.Worker}, nil)
+	if !errors.Is(err, proto.ErrSyncSourceUnavailable) {
+		t.Fatalf("want unavailable snapshot, got %v", err)
+	}
+}
+
+func TestPushRejectsUnvalidatedInput(t *testing.T) {
+	app := newTestService(t)
+	defer app.Close()
+	for _, payload := range [][]byte{{}, {1, 2, 3}} {
+		if err := app.Worker.Push(context.Background(), proto.SyncBlob{Payload: payload}); err == nil {
+			t.Fatal("accepted malformed blob")
+		}
+	}
+	expired := makeTestSyncBlob(t, 0x12345678, uint32(time.Now().Unix())-1)
+	if err := app.Worker.Push(context.Background(), proto.SyncBlob{ID: expired.BlobID, Payload: expired.Blob}); !errors.Is(err, proto.ErrSyncBlobExpired) {
+		t.Fatalf("accepted expired blob: %v", err)
+	}
+	future := makeTestSyncBlob(t, 0x12345678, uint32(time.Now().Unix())+7200)
+	if err := app.Worker.Push(context.Background(), proto.SyncBlob{ID: future.BlobID, Payload: future.Blob}); err == nil {
+		t.Fatal("accepted future publication")
+	}
+	if app.Worker.TotalSyncedMessages() != 0 {
+		t.Fatal("invalid input reached the index")
 	}
 }

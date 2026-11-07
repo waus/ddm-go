@@ -60,6 +60,7 @@ var (
 	addressEncoding = base32.StdEncoding.WithPadding(base32.NoPadding)
 	ErrBadAddress   = errors.New("invalid address")
 
+	ErrSyncBlobExpired           = errors.New("sync blob is expired")
 	ErrSyncSourceUnavailable     = errors.New("sync source is not available")
 	ErrSyncSourceRequestFailed   = errors.New("sync source request failed")
 	ErrSyncSourceInvalidResponse = errors.New("sync source returned invalid response")
@@ -71,3 +72,5 @@ var (
 	errConfigRecordEmpty    = simpleError("config record must not be empty")
 	errConfigPayloadEmpty   = simpleError("config payload must not be empty")
 )
+
+const MaxSyncCoveragePrefixes = 256

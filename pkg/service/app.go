@@ -13,7 +13,10 @@ import (
 	"github.com/waus/ddm-go/pkg/db"
 	"github.com/waus/ddm-go/pkg/model"
 	"github.com/waus/ddm-go/pkg/pow"
+	"github.com/waus/ddm-go/pkg/proto"
 	"github.com/waus/ddm-go/pkg/syncengine"
+	filesource "github.com/waus/ddm-go/pkg/syncengine/transports/file"
+	httpsource "github.com/waus/ddm-go/pkg/syncengine/transports/http"
 
 	"github.com/google/uuid"
 )
@@ -86,10 +89,28 @@ func NewApp(workdir string) (*App, error) {
 		return nil, err
 	}
 	service.accountManager = accounts
-	service.syncWorker, err = syncengine.NewWorker(storage, configs, service.processImportedEncryptedMessage, service.configs.ConfigAtUnix)
+	service.syncWorker, err = syncengine.NewWorker(storage, configs, service.processImportedEncryptedMessage, service.validateSyncBlob, syncengine.NewShardPolicy(syncengine.TargetShardLeaves, func(ctx context.Context) ([]proto.StreamID, error) {
+		accounts, err := storage.ListAccounts(ctx)
+		if err != nil {
+			return nil, err
+		}
+		streams := make([]proto.StreamID, 0, len(accounts))
+		for _, a := range accounts {
+			streams = append(streams, a.StreamID)
+		}
+		return streams, nil
+	}))
 	if err != nil {
 		_ = storage.Close()
 		return nil, err
+	}
+	for _, transport := range []model.Transport{filesource.Transport{}, httpsource.Transport{}} {
+		if err := service.syncWorker.RegisterTransport(ctx, transport); err != nil {
+			service.syncWorker.Stop()
+			cancel()
+			_ = storage.Close()
+			return nil, err
+		}
 	}
 	go service.runOutboxWorker(ctx) //nolint
 	go service.runReliableDeliveryRetryWorker(ctx)

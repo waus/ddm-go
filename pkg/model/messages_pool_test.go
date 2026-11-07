@@ -1,11 +1,8 @@
 package model
 
 import (
-	"context"
 	"crypto/sha256"
-	"errors"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -14,50 +11,10 @@ import (
 
 const testSyncPoolRootRetention = 10 * time.Minute
 
-type syncPoolStorageStub struct {
-	mu         sync.Mutex
-	deleted    []proto.SyncBlobID
-	attempted  []proto.SyncBlobID
-	failCounts map[proto.SyncBlobID]int
-}
-
-func (s *syncPoolStorageStub) DeleteSyncBlobByID(ctx context.Context, blobID proto.SyncBlobID) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.attempted = append(s.attempted, blobID)
-	if s.failCounts[blobID] > 0 {
-		s.failCounts[blobID]--
-		return errors.New("delete failed")
-	}
-
-	s.deleted = append(s.deleted, blobID)
-	return nil
-}
-
-func (s *syncPoolStorageStub) Deleted() []proto.SyncBlobID {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	out := make([]proto.SyncBlobID, len(s.deleted))
-	copy(out, s.deleted)
-	return out
-}
-
-func (s *syncPoolStorageStub) Attempts() []proto.SyncBlobID {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	out := make([]proto.SyncBlobID, len(s.attempted))
-	copy(out, s.attempted)
-	return out
-}
-
 func TestSyncPoolExposesEmptyRootWithoutMessages(t *testing.T) {
 	t.Parallel()
 
-	pool := NewBlobsTree(nil, nil)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(nil)
 
 	root := pool.LatestRoot()
 	if root.Node.Leaf != nil {
@@ -90,8 +47,7 @@ func TestSyncPoolExposesEmptyRootWithoutMessages(t *testing.T) {
 func TestSyncPoolAddIndexesRootAndNodes(t *testing.T) {
 	t.Parallel()
 
-	pool := NewBlobsTree(nil, nil)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(nil)
 
 	id := mustSyncBlobIDFromHex(t, strings.Repeat("01", proto.SyncBlobIDSize))
 	ttl := uint32(time.Now().Unix()) + 3600
@@ -152,8 +108,7 @@ func TestSyncPoolAddIndexesRootAndNodes(t *testing.T) {
 func TestSyncPoolAddDuplicateDoesNotAppendRoot(t *testing.T) {
 	t.Parallel()
 
-	pool := NewBlobsTree(nil, nil)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(nil)
 
 	id := mustSyncBlobIDFromHex(t, strings.Repeat("ab", proto.SyncBlobIDSize))
 	ttl := uint32(time.Now().Unix()) + 3600
@@ -190,11 +145,10 @@ func TestSyncPoolAddDuplicateDoesNotAppendRoot(t *testing.T) {
 	}
 }
 
-func TestSyncPoolWorkerCollectsExpiredRoot(t *testing.T) {
+func TestSyncPoolCollectsExpiredRoot(t *testing.T) {
 	t.Parallel()
 
-	pool := NewBlobsTree(nil, nil)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(nil)
 
 	id := mustSyncBlobIDFromHex(t, strings.Repeat("cd", proto.SyncBlobIDSize))
 	ttl := uint32(time.Now().Unix())
@@ -207,31 +161,19 @@ func TestSyncPoolWorkerCollectsExpiredRoot(t *testing.T) {
 		t.Fatal("expected initial insert to change root")
 	}
 
-	deadline := time.Now().Add(blobStorageGcInterval * 2)
-	for time.Now().Before(deadline) {
-		roots := pool.copyRoots()
-		if len(roots) >= 3 {
-			latest := roots[len(roots)-1]
-			if latest.Node.Branch == nil {
-				t.Fatal("expected latest root branch")
-			}
-			if got, want := latest.Node.Branch.ChildrenCount, uint32(0); got != want {
-				t.Fatalf("latest root children count = %d, want %d", got, want)
-			}
-
-			rootEntries := liveSyncPoolRootEntriesForTest(pool)
-			if rootEntries[len(rootEntries)-1].createdByAddingNode != nil {
-				t.Fatal("expected expired-garbage root to clear add metadata")
-			}
-			if got, want := roots[1].ID, initialRootID; got != want {
-				t.Fatalf("initial root id = %x, want %x", got, want)
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	pool.CollectGarbage(ttl)
+	roots := pool.copyRoots()
+	if len(roots) != 3 {
+		t.Fatalf("roots = %d, want 3", len(roots))
+	}
+	latest := roots[len(roots)-1]
+	if latest.Node.Branch == nil || latest.Node.Branch.ChildrenCount != 0 {
+		t.Fatal("expected empty root after expiry")
+	}
+	if roots[1].ID != initialRootID {
+		t.Fatal("expired snapshot must remain available")
 	}
 
-	t.Fatal("timed out waiting for worker garbage collection")
 }
 
 func (p *BlobsTree) copyRoots() []blobsRootRecord {
@@ -248,8 +190,7 @@ func (p *BlobsTree) copyRoots() []blobsRootRecord {
 func TestSyncPoolRootsRetainAddMetadataPerInsertedRoot(t *testing.T) {
 	t.Parallel()
 
-	pool := NewBlobsTree(nil, nil)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(nil)
 
 	idA := mustSyncBlobIDFromHex(t, strings.Repeat("01", proto.SyncBlobIDSize))
 	idB := mustSyncBlobIDFromHex(t, strings.Repeat("02", proto.SyncBlobIDSize))
@@ -316,8 +257,7 @@ func TestSyncPoolPreloadBuildsRootWithoutAddMetadata(t *testing.T) {
 		BlobsTreeInitRecord{SyncBlobID: idB, ExpiresAt: ttl},
 	)
 
-	pool := NewBlobsTree(nil, preload)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(preload)
 
 	roots := pool.copyRoots()
 	if len(roots) != 2 {
@@ -366,8 +306,7 @@ func TestSyncPoolIndexesSharedSubtreeOnce(t *testing.T) {
 		t.Fatalf("extend root with sibling branch: %v", err)
 	}
 
-	pool := NewBlobsTree(nil, nil)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(nil)
 	resetPoolRootsForTest(pool)
 
 	pool.mu.Lock()
@@ -419,8 +358,7 @@ func TestSyncPoolObsoleteRootGCCompactsRoots(t *testing.T) {
 		BlobsTreeInitRecord{SyncBlobID: idD, ExpiresAt: ttl},
 	)
 
-	pool := NewBlobsTree(nil, nil)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(nil)
 	resetPoolRootsForTest(pool)
 
 	baseTime := time.Now().Unix() - int64(testSyncPoolRootRetention/time.Second) - 1
@@ -460,9 +398,7 @@ func TestSyncPoolObsoleteRootGCCompactsRoots(t *testing.T) {
 func TestSyncPoolObsoleteRootGCDeletesUnsharedLeaf(t *testing.T) {
 	t.Parallel()
 
-	storage := &syncPoolStorageStub{}
-	pool := NewBlobsTree(storage, nil)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(nil)
 	resetPoolRootsForTest(pool)
 
 	ttl := uint32(time.Now().Unix()) + 3600
@@ -479,7 +415,7 @@ func TestSyncPoolObsoleteRootGCDeletesUnsharedLeaf(t *testing.T) {
 	pool.appendRootLocked(rootB, baseTime+1, nil)
 	pool.mu.Unlock()
 
-	pool.runGarbageCollection(baseTime + 1 + int64(testSyncPoolRootRetention/time.Second))
+	deleted := pool.CollectGarbage(uint32(baseTime + 1 + int64(testSyncPoolRootRetention/time.Second)))
 
 	roots := pool.copyRoots()
 	if got, want := len(roots), 1; got != want {
@@ -492,7 +428,6 @@ func TestSyncPoolObsoleteRootGCDeletesUnsharedLeaf(t *testing.T) {
 		t.Fatal("expected surviving root id to remain indexed")
 	}
 
-	deleted := storage.Deleted()
 	if got, want := len(deleted), 1; got != want {
 		t.Fatalf("deleted blob count = %d, want %d", got, want)
 	}
@@ -504,9 +439,7 @@ func TestSyncPoolObsoleteRootGCDeletesUnsharedLeaf(t *testing.T) {
 func TestSyncPoolObsoleteRootGCKeepsSharedSubtree(t *testing.T) {
 	t.Parallel()
 
-	storage := &syncPoolStorageStub{}
-	pool := NewBlobsTree(storage, nil)
-	t.Cleanup(pool.Close)
+	pool := NewBlobsTree(nil)
 	resetPoolRootsForTest(pool)
 
 	ttl := uint32(time.Now().Unix()) + 3600
@@ -536,7 +469,7 @@ func TestSyncPoolObsoleteRootGCKeepsSharedSubtree(t *testing.T) {
 	beforeRefs := sharedEntry.refs
 	pool.mu.Unlock()
 
-	pool.runGarbageCollection(baseTime + 1 + int64(testSyncPoolRootRetention/time.Second))
+	deleted := pool.CollectGarbage(uint32(baseTime + 1 + int64(testSyncPoolRootRetention/time.Second)))
 
 	roots := pool.copyRoots()
 	if got, want := len(roots), 1; got != want {
@@ -549,7 +482,6 @@ func TestSyncPoolObsoleteRootGCKeepsSharedSubtree(t *testing.T) {
 		t.Fatal("expected shared descendant id to remain indexed")
 	}
 
-	deleted := storage.Deleted()
 	if len(deleted) != 0 {
 		t.Fatalf("deleted blob count = %d, want 0", len(deleted))
 	}

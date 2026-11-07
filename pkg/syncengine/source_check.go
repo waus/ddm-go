@@ -2,6 +2,7 @@ package syncengine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"strings"
@@ -10,11 +11,15 @@ import (
 	"github.com/waus/ddm-go/pkg/proto"
 )
 
-func checkSource(ctx context.Context, configAtUnix func(int64) (proto.ConfigRuntime, error), s model.Source) error {
+func checkSource(ctx context.Context, validateBlob BlobValidator, s model.Source) error {
 	root, err := s.GetMessageIndexRoot(ctx)
 	if err != nil {
 		return err
 	}
+	return checkSnapshot(ctx, validateBlob, s, root)
+}
+
+func checkSnapshot(ctx context.Context, validateBlob BlobValidator, s model.Source, root *proto.MessageIndexNode) error {
 	if root == nil {
 		return nil
 	}
@@ -30,20 +35,20 @@ func checkSource(ctx context.Context, configAtUnix func(int64) (proto.ConfigRunt
 			return err
 		}
 		rank := sourceCheckRandomRank(root)
-		if err := checkSourceSample(ctx, configAtUnix, s, root, rank); err != nil {
+		if err := checkSourceSample(ctx, validateBlob, s, root, rank); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkSourceSample(ctx context.Context, configAtUnix func(int64) (proto.ConfigRuntime, error), s model.Source, node *proto.MessageIndexNode, rank uint32) error {
+func checkSourceSample(ctx context.Context, validateBlob BlobValidator, s model.Source, node *proto.MessageIndexNode, rank uint32) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if node.Leaf != nil {
-			return checkSourceLeaf(ctx, configAtUnix, s, *node.Leaf)
+			return checkSourceLeaf(ctx, validateBlob, s, *node.Leaf)
 		}
 
 		branch := node.Branch
@@ -94,7 +99,7 @@ func checkSourceLoadChildren(ctx context.Context, s model.Source, branch proto.M
 			return out, err
 		}
 		if child == nil {
-			return out, sourceCheckInvalid("sync source %s returned nil message index node %s", s.ID(), childID.Hex())
+			return out, fmt.Errorf("%w: snapshot node %s", proto.ErrSyncSourceUnavailable, childID.Hex())
 		}
 		if err := child.Validate(); err != nil {
 			return out, sourceCheckInvalid("validate child node %s: %v", childID.Hex(), err)
@@ -136,7 +141,7 @@ func checkSourceLoadChildren(ctx context.Context, s model.Source, branch proto.M
 	return out, nil
 }
 
-func checkSourceLeaf(ctx context.Context, configAtUnix func(int64) (proto.ConfigRuntime, error), s model.Source, leaf proto.MessageIndexLeaf) error {
+func checkSourceLeaf(ctx context.Context, validateBlob BlobValidator, s model.Source, leaf proto.MessageIndexLeaf) error {
 	results, err := s.GetSyncBlobs(ctx, []proto.SyncBlobID{leaf.SyncBlobID})
 	if err != nil {
 		return err
@@ -146,12 +151,15 @@ func checkSourceLeaf(ctx context.Context, configAtUnix func(int64) (proto.Config
 	}
 	blob := results[0]
 	if blob == nil {
-		return sourceCheckInvalid("sync source %s returned nil sync blob %s", s.ID(), leaf.SyncBlobID.Hex())
+		return fmt.Errorf("%w: sync blob %s", proto.ErrSyncSourceUnavailable, leaf.SyncBlobID.Hex())
 	}
 	if blob.ID != leaf.SyncBlobID {
 		return sourceCheckInvalid("sync source %s returned sync blob %s, want %s", s.ID(), blob.ID.Hex(), leaf.SyncBlobID.Hex())
 	}
-	blobID, encrypted, err := validateSourceBlob(blob.Payload, configAtUnix)
+	blobID, encrypted, err := validateBlob(blob.Payload)
+	if errors.Is(err, proto.ErrSyncBlobExpired) {
+		return err
+	}
 	if err != nil {
 		return sourceCheckInvalid("validate sampled sync blob %s: %v", leaf.SyncBlobID.Hex(), err)
 	}
@@ -162,22 +170,6 @@ func checkSourceLeaf(ctx context.Context, configAtUnix func(int64) (proto.Config
 		return sourceCheckInvalid("sync blob %s ttl mismatch: tree=%d blob=%d", blobID.Hex(), leaf.TTL, encrypted.ExpiresTime)
 	}
 	return nil
-}
-
-func validateSourceBlob(blobPayload []byte, configAtUnix func(int64) (proto.ConfigRuntime, error)) (proto.SyncBlobID, proto.EncryptedMessage, error) {
-	encrypted, err := proto.ParseBlob(blobPayload)
-	if err != nil {
-		return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
-	}
-	configTime, err := proto.BlobCreatedAtUnix(encrypted)
-	if err != nil {
-		return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
-	}
-	activeConfig, err := configAtUnix(int64(configTime))
-	if err != nil {
-		return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
-	}
-	return proto.ParseAndValidateBlobAtUnix(blobPayload, activeConfig, configTime)
 }
 
 func sourceCheckRandomRank(root *proto.MessageIndexNode) uint32 {

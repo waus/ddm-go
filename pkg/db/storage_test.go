@@ -86,8 +86,8 @@ func TestOpenStorageSeedsDefaultConfigRecordWhenTableIsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schema version: %v", err)
 	}
-	if number != 1 || dirty {
-		t.Fatalf("schema version = (%d, %v), want (1, false)", number, dirty)
+	if number != 2 || dirty {
+		t.Fatalf("schema version = (%d, %v), want (2, false)", number, dirty)
 	}
 }
 
@@ -132,7 +132,7 @@ func TestOpenStorageRejectsNewerSchemaVersion(t *testing.T) {
 		dbConn,
 		`CREATE TABLE schema_version(number INTEGER NOT NULL, dirty BOOLEAN NOT NULL);`,
 	)
-	mustExec(t, dbConn, `INSERT INTO schema_version(number, dirty) VALUES(2, FALSE);`)
+	mustExec(t, dbConn, `INSERT INTO schema_version(number, dirty) VALUES(3, FALSE);`)
 	if err := dbConn.Close(); err != nil {
 		t.Fatalf("close sqlite: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestOpenStorageRejectsNewerSchemaVersion(t *testing.T) {
 		_ = storage.Close()
 		t.Fatal("expected newer schema version error")
 	}
-	if got := err.Error(); !strings.Contains(got, "newer than supported version 1") {
+	if got := err.Error(); !strings.Contains(got, "newer than supported version 2") {
 		t.Fatalf("error = %q, want newer schema version", got)
 	}
 }

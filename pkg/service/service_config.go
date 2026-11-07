@@ -17,5 +17,5 @@ func (a *App) validateSyncBlob(blobPayload []byte) (proto.SyncBlobID, proto.Encr
 	if err != nil {
 		return proto.SyncBlobID{}, proto.EncryptedMessage{}, err
 	}
-	return proto.ParseAndValidateBlobAtUnix(blobPayload, config, configTime)
+	return proto.ParseAndValidateBlob(blobPayload, config)
 }

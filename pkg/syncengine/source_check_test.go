@@ -12,7 +12,9 @@ import (
 func TestCheckSourceAcceptsEmptyRoot(t *testing.T) {
 	t.Parallel()
 
-	err := checkSource(context.Background(), func(int64) (proto.ConfigRuntime, error) { return proto.ConfigRuntime{}, nil }, &checkSourceTestSource{
+	err := checkSource(context.Background(), func([]byte) (proto.SyncBlobID, proto.EncryptedMessage, error) {
+		return proto.SyncBlobID{}, proto.EncryptedMessage{}, nil
+	}, &checkSourceTestSource{
 		root: &proto.MessageIndexNode{Branch: &proto.MessageIndexBranch{}},
 	})
 	if err != nil {
@@ -42,7 +44,9 @@ func TestCheckSourceRejectsInflatedChildrenCount(t *testing.T) {
 		},
 	}
 
-	err := checkSource(context.Background(), func(int64) (proto.ConfigRuntime, error) { return proto.ConfigRuntime{}, nil }, &checkSourceTestSource{
+	err := checkSource(context.Background(), func([]byte) (proto.SyncBlobID, proto.EncryptedMessage, error) {
+		return proto.SyncBlobID{}, proto.EncryptedMessage{}, nil
+	}, &checkSourceTestSource{
 		root: root,
 		nodes: map[proto.MessageIndexNodeID]*proto.MessageIndexNode{
 			leafNodeID: &leaf,

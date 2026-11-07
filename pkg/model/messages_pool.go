@@ -1,18 +1,12 @@
 package model
 
 import (
-	"context"
 	"fmt"
-	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/waus/ddm-go/pkg/proto"
 )
-
-type storage interface {
-	DeleteSyncBlobByID(ctx context.Context, blobID proto.SyncBlobID) error
-}
 
 type BlobsTreeInitRecord struct {
 	SyncBlobID proto.SyncBlobID
@@ -42,27 +36,16 @@ type blobsTreeRootEntry struct {
 }
 
 type BlobsTree struct {
-	storage   storage
 	mu        sync.RWMutex
 	hashes    map[proto.MessageIndexNodeID]*indexedMessageIndexNode
 	roots     []blobsTreeRootEntry
 	rootsHead int
-	Close     func()
 }
 
-func NewBlobsTree(storage storage, preload <-chan BlobsTreeInitRecord) *BlobsTree {
-	stop := make(chan struct{})
-	pool := &BlobsTree{
-		storage: storage,
-		hashes:  make(map[proto.MessageIndexNodeID]*indexedMessageIndexNode),
-		Close: sync.OnceFunc(func() {
-			stop <- struct{}{}
-		}),
-	}
+func NewBlobsTree(preload <-chan BlobsTreeInitRecord) *BlobsTree {
+	pool := &BlobsTree{hashes: make(map[proto.MessageIndexNodeID]*indexedMessageIndexNode)}
 	pool.appendRootLocked(newEmptyMessageIndexNode(), time.Now().Unix(), nil)
-
 	pool.preload(preload)
-	go pool.worker(stop)
 	return pool
 }
 
@@ -110,19 +93,6 @@ func (p *BlobsTree) Node(id proto.MessageIndexNodeID) (proto.MessageIndexNode, b
 	return mustProtoMessageIndexNode(node.node), true
 }
 
-func (p *BlobsTree) worker(stop chan struct{}) {
-	t := time.NewTicker(blobStorageGcInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-t.C:
-			p.runGarbageCollection(time.Now().Unix())
-		}
-	}
-}
-
 func (p *BlobsTree) preload(preload <-chan BlobsTreeInitRecord) {
 	if preload == nil {
 		return
@@ -145,21 +115,12 @@ func (p *BlobsTree) preload(preload <-chan BlobsTreeInitRecord) {
 	p.appendRootLocked(root, time.Now().Unix(), nil)
 }
 
-func (p *BlobsTree) runGarbageCollection(now int64) {
-	threshold := uint32(now)
-	var deletedBlobIDs []proto.SyncBlobID
-
+// CollectGarbage removes expired leaves and obsolete snapshots, returning unreferenced blobs.
+func (p *BlobsTree) CollectGarbage(now uint32) []proto.SyncBlobID {
 	p.mu.Lock()
-	p.collectExpiredMessagesLocked(threshold, now)
-	deletedBlobIDs = p.collectObsoleteRootsLocked(now)
-	p.mu.Unlock()
-
-	failedDeletes := p.deleteBlobIDs(deletedBlobIDs)
-	if len(failedDeletes) > 0 {
-		for _, blobID := range failedDeletes {
-			slog.Warn("failed to delete obsolete", "blobID", blobID.String())
-		}
-	}
+	defer p.mu.Unlock()
+	p.collectExpiredMessagesLocked(now, int64(now))
+	return p.collectObsoleteRootsLocked(int64(now))
 }
 
 func (p *BlobsTree) latestRootLocked() blobsTreeRootEntry {
@@ -315,20 +276,6 @@ func (p *BlobsTree) deleteIndexedNodeLocked(entry *indexedMessageIndexNode, dele
 		return
 	}
 	*deletedBlobIDs = append(*deletedBlobIDs, blobID)
-}
-
-func (p *BlobsTree) deleteBlobIDs(blobIDs []proto.SyncBlobID) []proto.SyncBlobID {
-	if len(blobIDs) == 0 {
-		return nil
-	}
-
-	failedDeletes := make([]proto.SyncBlobID, 0)
-	for _, blobID := range blobIDs {
-		if err := p.storage.DeleteSyncBlobByID(context.Background(), blobID); err != nil {
-			failedDeletes = append(failedDeletes, blobID)
-		}
-	}
-	return failedDeletes
 }
 
 func cloneBlobsAddedNodeRecord(record *blobsAddedNodeRecord) *blobsAddedNodeRecord {

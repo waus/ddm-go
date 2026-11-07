@@ -35,6 +35,11 @@ type PushRequest struct {
 	Payload string `json:"payload"`
 }
 
+type StateResponse struct {
+	Root     *MessageIndexNodeResponse `json:"root"`
+	Coverage []proto.StreamPrefix      `json:"coverage"`
+}
+
 type RootResponse struct {
 	Root *MessageIndexNodeResponse `json:"root"`
 }
@@ -116,6 +121,7 @@ func (s *Server) makeHandler() http.Handler {
 	mux.HandleFunc("/lookup", s.handleBlobLookup)
 	mux.HandleFunc("/push", s.handlePush)
 	mux.HandleFunc("/root", s.handleRoot)
+	mux.HandleFunc("/state", s.handleState)
 	mux.HandleFunc("/node/", s.handleNode)
 	mux.Handle("/metrics", promhttp.Handler())
 	return syncSourceHTTPLoggingMiddleware(mux)
@@ -698,3 +704,25 @@ var syncSourceDebugTemplate = template.Must(template.New("sync-source-debug").Pa
 </body>
 </html>
 `))
+
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeMethodNotAllowed(w, http.MethodGet)
+		return
+	}
+	state, err := proto.ReadSyncState(r.Context(), s.source)
+	if err != nil {
+		writeSyncSourceError(w, err)
+		return
+	}
+	response := StateResponse{Coverage: state.Coverage}
+	if state.Root != nil {
+		root, err := messageIndexNodeToHTTP(*state.Root)
+		if err != nil {
+			writeInternalError(w)
+			return
+		}
+		response.Root = &root
+	}
+	writeJSON(w, http.StatusOK, response)
+}
