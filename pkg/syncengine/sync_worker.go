@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -277,6 +278,10 @@ func (w *Worker) run(ctx context.Context, preloadCount int, subworkers []chan sy
 			sources := w.sources.getActive(syncWorkerCount)
 		ext:
 			for _, s := range sources {
+				if !s.syncing.CompareAndSwap(false, true) {
+					syncSourceDispatchMetric.WithLabelValues(s.ID(), "busy").Inc()
+					continue
+				}
 				for _, sw := range subworkers {
 					select {
 					case sw <- syncTask{
@@ -289,6 +294,7 @@ func (w *Worker) run(ctx context.Context, preloadCount int, subworkers []chan sy
 
 					}
 				}
+				s.syncing.Store(false)
 				syncSourceDispatchMetric.WithLabelValues(s.ID(), "busy").Inc()
 			}
 			ticker.Reset(time.Second * 5)
@@ -339,6 +345,7 @@ func (w *Worker) syncSubworker(ctx context.Context) chan syncTask {
 				startedAt := time.Now()
 				taskCtx, cancel := context.WithTimeout(ctx, time.Minute*10)
 				err := w.sync(taskCtx, t.prefix, t.s)
+				t.s.syncing.Store(false)
 				cancel()
 				result := syncMetricResult(err)
 				syncWorkerTaskDurationMetric.WithLabelValues(t.s.ID(), result).Observe(time.Since(startedAt).Seconds())
@@ -351,25 +358,27 @@ func (w *Worker) syncSubworker(ctx context.Context) chan syncTask {
 	return c
 }
 
-func (w *Worker) sync(ctx context.Context, prefix string, s *source) error {
+func (w *Worker) sync(ctx context.Context, prefix string, s *source) (err error) {
 	startedAt := time.Now()
-	result := "unsupported"
+	result := ""
 	defer func() {
+		if result == "" {
+			result = syncMetricResult(err)
+		}
 		syncSourceOperationDurationMetric.WithLabelValues(s.ID(), "sync", result).Observe(time.Since(startedAt).Seconds())
 	}()
 	configs, err := s.GetConfigs(ctx)
 	if err != nil {
-		result = syncMetricResult(err)
 		return err
 	}
 	for _, record := range configs {
 		if err := w.configs.AddRecord(ctx, record); err != nil {
-			result = syncMetricResult(err)
 			return err
 		}
 	}
 
 	if !s.Flags().Has(model.SyncSourceFlagSupportTree) {
+		result = "unsupported"
 		return nil
 	}
 	if err := w.refreshCoverage(ctx); err != nil {
@@ -386,34 +395,67 @@ func (w *Worker) sync(ctx context.Context, prefix string, s *source) error {
 	if err != nil {
 		return err
 	}
-	ranges := proto.IntersectCoverage(w.shards.Coverage(), state.Coverage)
-	ranges = proto.IntersectCoverage(ranges, []proto.StreamPrefix{proto.StreamPrefix(normalizedPrefix)})
-	local := &source{Source: w, rating: ratingDefault}
-	for _, p := range ranges {
-		if state.Root != nil {
-			if err = recursiveSync(ctx, w.validateBlob, string(p), state.Root, s, local, nil); err != nil {
-				return err
-			}
-		}
-	}
+	pull := proto.IntersectCoverage(w.shards.Coverage(), []proto.StreamPrefix{proto.StreamPrefix(normalizedPrefix)})
+	var push []proto.StreamPrefix
 	if s.Flags().Has(model.SyncSourceFlagWritable) {
-		root, rootErr := w.GetMessageIndexRoot(ctx)
-		if rootErr != nil {
-			return rootErr
-		}
+		push = state.Coverage
 		if !s.Flags().Has(model.SyncSourceFlagRouted) {
-			ranges = []proto.StreamPrefix{""}
-		}
-		for _, p := range ranges {
-			if root != nil {
-				if err = recursiveSync(ctx, w.validateBlob, string(p), root, local, s, nil); err != nil {
-					return err
-				}
-			}
+			push = []proto.StreamPrefix{""}
 		}
 	}
-	result = syncMetricResult(err)
-	return err
+	ranges := proto.NormalizeCoverage(append(slices.Clone(pull), push...))
+	local := &source{Source: w, rating: ratingDefault}
+	root, err := w.GetMessageIndexRoot(ctx)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.reconciled == nil {
+		s.reconciled = make(map[proto.StreamPrefix]syncCheckpoint)
+	}
+	for cached := range s.reconciled {
+		if !slices.Contains(ranges, cached) {
+			delete(s.reconciled, cached)
+		}
+	}
+	s.mu.Unlock()
+	for _, p := range ranges {
+		left, err := syncSubtree(ctx, local, root, string(p))
+		if err != nil {
+			return err
+		}
+		right, err := syncSubtree(ctx, s, state.Root, string(p))
+		if err != nil {
+			return err
+		}
+		checkpoint := syncCheckpoint{
+			hasLocal: left != nil, hasRemote: right != nil,
+			pull: proto.IntersectCoverage(pull, []proto.StreamPrefix{p}),
+			push: proto.IntersectCoverage(push, []proto.StreamPrefix{p}),
+		}
+		if left != nil {
+			checkpoint.local = left.Hash()
+		}
+		if right != nil {
+			checkpoint.remote = right.Hash()
+		}
+		s.mu.Lock()
+		cached, ok := s.reconciled[p]
+		s.mu.Unlock()
+		if ok && cached.matches(checkpoint) {
+			continue
+		}
+		if err := reconcile(ctx, w.validateBlob, left, right, local, s, checkpoint.pull, checkpoint.push); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.reconciled[p] = checkpoint
+		s.mu.Unlock()
+	}
+	return nil
 }
 
 // ID returns the local source id.
@@ -440,10 +482,16 @@ func (w *Worker) Push(ctx context.Context, blob proto.SyncBlob) error {
 	if id != blob.ID {
 		return fmt.Errorf("sync blob id %s does not match payload %s", blob.ID.Hex(), id.Hex())
 	}
-	return w.storeValidatedBlob(ctx, blob, encrypted)
+	for _, prefix := range w.shards.Coverage() {
+		if prefix.Matches(encrypted.StreamNumber) {
+			_, err = w.storeValidatedBlob(ctx, blob, encrypted)
+			return err
+		}
+	}
+	return fmt.Errorf("%w: stream %s outside maintained coverage", proto.ErrSyncSourceUnavailable, encrypted.StreamNumber.Hex())
 }
 
-func (w *Worker) storeValidatedBlob(ctx context.Context, blob proto.SyncBlob, encrypted proto.EncryptedMessage) error {
+func (w *Worker) storeValidatedBlob(ctx context.Context, blob proto.SyncBlob, encrypted proto.EncryptedMessage) (bool, error) {
 	imported := model.SyncBlob{
 		BlobID:    blob.ID,
 		Blob:      append([]byte(nil), blob.Payload...),
@@ -451,13 +499,13 @@ func (w *Worker) storeValidatedBlob(ctx context.Context, blob proto.SyncBlob, en
 		ExpiresAt: encrypted.ExpiresTime,
 	}
 	if err := w.onImportedBlob(ctx, encrypted); err != nil {
-		return fmt.Errorf("process imported sync blob %s callback: %w", imported.BlobID.Hex(), err)
+		return false, fmt.Errorf("process imported sync blob %s callback: %w", imported.BlobID.Hex(), err)
 	}
 
 	inserted, err := w.storage.InsertSyncBlob(ctx, imported)
 	if !inserted || err != nil {
-		return err
+		return false, err
 	}
 
-	return w.AddBlob(imported)
+	return true, w.AddBlob(imported)
 }

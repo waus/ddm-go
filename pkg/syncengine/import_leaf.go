@@ -4,63 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/waus/ddm-go/pkg/proto"
-	"strings"
 	"time"
+
+	"github.com/waus/ddm-go/pkg/proto"
 )
-
-func recursiveSync(ctx context.Context, validateBlob BlobValidator, prefix string, node *proto.MessageIndexNode, from, to *source, remaining *int) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if remaining != nil && *remaining <= 0 {
-		return nil
-	}
-	if err := node.Validate(); err != nil {
-		return sourceCheckInvalid("validate index node: %v", err)
-	}
-	existing, err := to.GetMessageIndexNode(ctx, node.Hash())
-	if err != nil {
-		return err
-	}
-	if existing != nil {
-		syncSourceNodesMetric.WithLabelValues(from.ID(), syncNodeType(node), "cached").Inc()
-		return nil
-	}
-
-	if node.Leaf != nil {
-		if !syncPrefixMatchesLeaf(prefix, node.Leaf.SyncBlobID) {
-			syncSourceNodesMetric.WithLabelValues(from.ID(), "leaf", "prefix_mismatch").Inc()
-			return nil
-		}
-		syncSourceNodesMetric.WithLabelValues(from.ID(), "leaf", "candidate").Inc()
-		if remaining != nil {
-			*remaining = *remaining - 1
-		}
-		return importLeaf(ctx, validateBlob, *node.Leaf, from, to)
-	}
-	children, err := checkSourceLoadChildren(ctx, from, *node.Branch)
-	if err != nil {
-		return err
-	}
-	for _, child := range children {
-		if child == nil {
-			continue
-		}
-		if child.Branch != nil && !strings.HasPrefix(child.Branch.Prefix, prefix) && !strings.HasPrefix(prefix, child.Branch.Prefix) {
-			continue
-		}
-		syncSourceNodesMetric.WithLabelValues(from.ID(), "branch", "walk").Inc()
-		if err := recursiveSync(ctx, validateBlob, prefix, child, from, to, remaining); err != nil {
-			return err
-		}
-		if remaining != nil && *remaining <= 0 {
-			return nil
-		}
-	}
-
-	return nil
-}
 
 func importLeaf(ctx context.Context, validateBlob BlobValidator, leaf proto.MessageIndexLeaf, from, to *source) error {
 	startedAt := time.Now()
@@ -68,6 +15,7 @@ func importLeaf(ctx context.Context, validateBlob BlobValidator, leaf proto.Mess
 	defer func() {
 		syncSourceOperationDurationMetric.WithLabelValues(from.ID(), "import_leaf", result).Observe(time.Since(startedAt).Seconds())
 	}()
+	ctx = context.WithValue(ctx, blobPurposeKey{}, BlobReadSync)
 	results, err := from.getSyncBlobs(ctx, []proto.SyncBlobID{leaf.SyncBlobID})
 	if err != nil {
 		result = syncMetricResult(err)
@@ -93,9 +41,11 @@ func importLeaf(ctx context.Context, validateBlob BlobValidator, leaf proto.Mess
 	}
 	blobID, encrypted, err := validateBlob(blob.Payload)
 	if errors.Is(err, proto.ErrSyncBlobExpired) {
+		result = "expired"
 		return nil
 	}
 	if err != nil {
+		result = "invalid"
 		syncSourceBlobsMetric.WithLabelValues(from.ID(), "invalid").Add(1)
 		return fmt.Errorf("validate imported sync blob %s: %w", leaf.SyncBlobID.Hex(), err)
 	}
@@ -112,37 +62,27 @@ func importLeaf(ctx context.Context, validateBlob BlobValidator, leaf proto.Mess
 		return fmt.Errorf("sync blob %s ttl mismatch: tree=%d blob=%d", blobID.Hex(), leaf.TTL, encrypted.ExpiresTime)
 	}
 
+	inserted := false
 	if local, ok := to.Source.(interface {
-		storeValidatedBlob(context.Context, proto.SyncBlob, proto.EncryptedMessage) error
+		storeValidatedBlob(context.Context, proto.SyncBlob, proto.EncryptedMessage) (bool, error)
 	}); ok {
-		err = local.storeValidatedBlob(ctx, *blob, encrypted)
+		inserted, err = local.storeValidatedBlob(ctx, *blob, encrypted)
+		result = "duplicate"
+		if inserted {
+			result = "imported"
+		}
 	} else {
 		err = to.Push(ctx, *blob)
+		result = "exported"
 	}
 	if err != nil {
 		syncSourceBlobsMetric.WithLabelValues(from.ID(), "storage_error").Add(1)
 		result = syncMetricResult(err)
 		return err
 	}
-	syncSourceBlobsMetric.WithLabelValues(from.ID(), "imported").Add(1)
-	from.increaseRatingConst(ratingGoodBlobReceived)
-	result = "imported"
+	syncSourceBlobsMetric.WithLabelValues(from.ID(), result).Add(1)
+	if inserted {
+		from.increaseRatingConst(ratingGoodBlobReceived)
+	}
 	return nil
-}
-
-func syncPrefixMatchesLeaf(syncPrefix string, id proto.SyncBlobID) bool {
-	if syncPrefix == "" {
-		return true
-	}
-	return strings.HasPrefix(id.Hex(), syncPrefix)
-}
-
-func syncNodeType(node *proto.MessageIndexNode) string {
-	if node == nil {
-		return "unknown"
-	}
-	if node.Leaf != nil {
-		return "leaf"
-	}
-	return "branch"
 }

@@ -142,6 +142,7 @@ func checkSourceLoadChildren(ctx context.Context, s model.Source, branch proto.M
 }
 
 func checkSourceLeaf(ctx context.Context, validateBlob BlobValidator, s model.Source, leaf proto.MessageIndexLeaf) error {
+	ctx = context.WithValue(ctx, blobPurposeKey{}, BlobReadSample)
 	results, err := s.GetSyncBlobs(ctx, []proto.SyncBlobID{leaf.SyncBlobID})
 	if err != nil {
 		return err

@@ -68,11 +68,6 @@ func (p *ShardPolicy) selectCoverage(ctx context.Context, s model.Source, state 
 	if err != nil {
 		return err
 	}
-	if state.Root != nil && sourceCheckSubtreeSize(state.Root) > p.targetLeaves {
-		if err := checkSnapshot(ctx, validate, s, state.Root); err != nil {
-			return err
-		}
-	}
 	next := make(map[proto.StreamID]proto.StreamPrefix, len(streams))
 	for _, stream := range streams {
 		key := stream.Hex()
@@ -96,16 +91,33 @@ func (p *ShardPolicy) selectCoverage(ctx context.Context, s model.Source, state 
 		}
 		next[stream] = proto.StreamPrefix(key[:depth])
 	}
-	// Account membership may change while a snapshot is being checked.
-	streams, err = p.receiverStreams(ctx)
-	if err != nil {
-		return err
+	sampled := local
+	for {
+		// Account membership may change during tree traversal or sampling.
+		streams, err = p.receiverStreams(ctx)
+		if err != nil {
+			return err
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		p.mu.Lock()
+		narrows := false
+		for _, stream := range streams {
+			if len(next[stream]) > max(MinSplit, len(p.selections[stream])) {
+				narrows = true
+				break
+			}
+		}
+		if sampled || !narrows {
+			break
+		}
+		p.mu.Unlock()
+		if err := checkSnapshot(ctx, validate, s, state.Root); err != nil {
+			return err
+		}
+		sampled = true
 	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-
-	p.mu.Lock()
 	defer p.mu.Unlock()
 	previous := p.selections
 	now := p.now()

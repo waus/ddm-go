@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/waus/ddm-go/pkg/model"
@@ -13,6 +14,7 @@ import (
 )
 
 type source struct {
+	syncing atomic.Bool
 	model.Source
 	id           string
 	mu           sync.Mutex
@@ -20,6 +22,7 @@ type source struct {
 	lastOnlineAt time.Time
 	lastSavedAt  time.Time
 	rating       float64
+	reconciled   map[proto.StreamPrefix]syncCheckpoint
 }
 
 type peerStorage interface {

@@ -35,6 +35,17 @@ func TestShardSelectionSamplesBeforeNarrowing(t *testing.T) {
 	remote := &recursiveSyncTestSource{id: "remote", root: root, nodes: nodes, blobs: map[proto.SyncBlobID]model.SyncBlob{a.BlobID: a, b.BlobID: b}}
 	policy := NewShardPolicy(1, func(context.Context) ([]proto.StreamID, error) { return []proto.StreamID{0x10000000}, nil })
 	state := proto.SyncState{Root: &root, Coverage: []proto.StreamPrefix{""}}
+	localPolicy := NewShardPolicy(1, func(context.Context) ([]proto.StreamID, error) { return []proto.StreamID{0x10000000}, nil })
+	if err := localPolicy.selectCoverage(ctx, remote, state, app.Worker.validateBlob, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(remote.blobLookups) != 0 {
+		t.Fatal("local selection fetched blobs for sampling")
+	}
+	if !reflect.DeepEqual(localPolicy.Coverage(), []proto.StreamPrefix{"1"}) {
+		t.Fatalf("local coverage: %v", localPolicy.Coverage())
+	}
+
 	if err := policy.selectCoverage(ctx, remote, state, app.Worker.validateBlob, false); err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +54,13 @@ func TestShardSelectionSamplesBeforeNarrowing(t *testing.T) {
 	}
 	if len(remote.blobLookups) != sourceCheckSampleCount {
 		t.Fatalf("samples: %d", len(remote.blobLookups))
+	}
+	remote.blobLookups = nil
+	if err := policy.selectCoverage(ctx, remote, state, app.Worker.validateBlob, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(remote.blobLookups) != 0 {
+		t.Fatal("unchanged selection triggered sampling")
 	}
 	root.Branch.ChildrenCount++
 	before := policy.Coverage()
@@ -73,9 +91,10 @@ func TestDisjointRoutedCoverageAndFixedStorage(t *testing.T) {
 	if err := app.Worker.sync(ctx, "", &source{Source: remote, rating: ratingDefault}); err != nil {
 		t.Fatal(err)
 	}
-	if len(remote.pushed) != 0 {
-		t.Fatal("routed sync crossed disjoint coverage")
+	if len(remote.pushed) != 1 || remote.pushed[0] != blob.BlobID {
+		t.Fatal("routed sync did not export the remote range")
 	}
+	remote.pushed = nil
 	remote.flags &^= model.SyncSourceFlagRouted
 	if err := app.Worker.sync(ctx, "1", &source{Source: remote, rating: ratingDefault}); err != nil {
 		t.Fatal(err)

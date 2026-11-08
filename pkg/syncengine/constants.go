@@ -32,3 +32,10 @@ const (
 )
 
 const ShardReassessmentInterval = 10 * time.Minute
+
+const (
+	BlobReadUnspecified BlobReadPurpose = "unspecified"
+	BlobReadSync        BlobReadPurpose = "sync"
+	BlobReadSample      BlobReadPurpose = "sample"
+	BlobReadReplica     BlobReadPurpose = "replica_probe"
+)

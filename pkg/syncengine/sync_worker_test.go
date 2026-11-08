@@ -157,7 +157,7 @@ func TestRecursiveSyncImportsMissingLeavesAndSkipsKnownSubtrees(t *testing.T) {
 	receivedBefore := metricValue(t, syncSourceBlobsMetric.WithLabelValues(testSource.id, "received"))
 	ratingBefore := metricValue(t, syncSourceRatingMetric.WithLabelValues(testSource.id))
 	validateBlob := app.Worker.validateBlob
-	if err := recursiveSync(ctx, validateBlob, "", &root, &source{Source: testSource}, &source{Source: app.Worker}, nil); err != nil {
+	if err := importSnapshot(ctx, validateBlob, "", &root, &source{Source: testSource}, &source{Source: app.Worker}); err != nil {
 		t.Fatalf("recursive sync: %v", err)
 	}
 
@@ -252,7 +252,7 @@ func TestRecursiveSyncRespectsStreamPrefix(t *testing.T) {
 		},
 	}
 	validateBlob := app.Worker.validateBlob
-	if err := recursiveSync(ctx, validateBlob, wantedBlob.BlobID.Hex()[:8], &root, &source{Source: testSource}, &source{Source: app.Worker}, nil); err != nil {
+	if err := importSnapshot(ctx, validateBlob, wantedBlob.BlobID.Hex()[:8], &root, &source{Source: testSource}, &source{Source: app.Worker}); err != nil {
 		t.Fatalf("recursive sync with prefix: %v", err)
 	}
 
@@ -614,6 +614,8 @@ func metricValue(t *testing.T, metric prometheus.Metric) float64 {
 	switch {
 	case snapshot.Counter != nil:
 		return snapshot.Counter.GetValue()
+	case snapshot.Histogram != nil:
+		return float64(snapshot.Histogram.GetSampleCount())
 	case snapshot.Gauge != nil:
 		return snapshot.Gauge.GetValue()
 	default:
@@ -634,7 +636,7 @@ func TestRecursiveSyncChecksMetadataBeforeUsingIt(t *testing.T) {
 		t.Fatal("metadata must preserve the protocol hash")
 	}
 	remote := &recursiveSyncTestSource{id: t.Name(), root: root, nodes: nodes}
-	err := recursiveSync(ctx, app.Worker.validateBlob, "", &root, &source{Source: remote}, &source{Source: app.Worker}, nil)
+	err := importSnapshot(ctx, app.Worker.validateBlob, "", &root, &source{Source: remote}, &source{Source: app.Worker})
 	if !errors.Is(err, proto.ErrSyncSourceInvalidResponse) {
 		t.Fatalf("want invalid metadata, got %v", err)
 	}
@@ -647,7 +649,7 @@ func TestRecursiveSyncReportsCollectedSnapshotAsUnavailable(t *testing.T) {
 	blob := makeTestSyncBlob(t, 0x12345678, uint32(time.Now().Unix())+600)
 	root, _ := buildRecursiveSyncTree(t, []model.SyncBlob{blob})
 	remote := &recursiveSyncTestSource{id: t.Name(), root: root}
-	err := recursiveSync(ctx, app.Worker.validateBlob, "", &root, &source{Source: remote}, &source{Source: app.Worker}, nil)
+	err := importSnapshot(ctx, app.Worker.validateBlob, "", &root, &source{Source: remote}, &source{Source: app.Worker})
 	if !errors.Is(err, proto.ErrSyncSourceUnavailable) {
 		t.Fatalf("want unavailable snapshot, got %v", err)
 	}
@@ -671,5 +673,56 @@ func TestPushRejectsUnvalidatedInput(t *testing.T) {
 	}
 	if app.Worker.TotalSyncedMessages() != 0 {
 		t.Fatal("invalid input reached the index")
+	}
+}
+
+func importSnapshot(ctx context.Context, validate BlobValidator, prefix string, node *proto.MessageIndexNode, from, to *source) error {
+	localRoot, err := to.GetMessageIndexRoot(ctx)
+	if err != nil {
+		return err
+	}
+	return reconcile(ctx, validate, localRoot, node, to, from, []proto.StreamPrefix{proto.StreamPrefix(prefix)}, nil)
+}
+
+func TestImportLeafMetricsDistinguishInsertDuplicateAndExport(t *testing.T) {
+	t.Parallel()
+	app := newTestService(t)
+	defer func() { _ = app.Close() }()
+	blob := makeTestSyncBlob(t, 0x71020304, uint32(time.Now().Add(30*time.Minute).Unix()))
+	remote := &source{Source: &recursiveSyncTestSource{id: t.Name(), blobs: map[proto.SyncBlobID]model.SyncBlob{blob.BlobID: blob}}, rating: ratingDefault}
+	local := &source{Source: app.Worker}
+	leaf := proto.MessageIndexLeaf{SyncBlobID: blob.BlobID, TTL: blob.ExpiresAt}
+	for range 2 {
+		if err := importLeaf(context.Background(), app.Worker.validateBlob, leaf, remote, local); err != nil {
+			t.Fatal(err)
+		}
+	}
+	destination := &source{Source: &recursiveSyncTestSource{id: t.Name() + "/destination"}}
+	if err := importLeaf(context.Background(), app.Worker.validateBlob, leaf, remote, destination); err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []string{"imported", "duplicate", "exported"} {
+		if got := metricValue(t, syncSourceBlobsMetric.WithLabelValues(remote.ID(), result)); got != 1 {
+			t.Fatalf("%s count = %v, want 1", result, got)
+		}
+	}
+}
+
+func TestSyncMetricsReportSnapshotFailure(t *testing.T) {
+	t.Parallel()
+	app := newTestService(t)
+	defer func() { _ = app.Close() }()
+	remote := &source{Source: &recursiveSyncTestSource{id: t.Name(), rootErr: proto.ErrSyncSourceUnavailable}, rating: ratingDefault}
+	err := app.Worker.sync(context.Background(), "", remote)
+	if !errors.Is(err, proto.ErrSyncSourceUnavailable) {
+		t.Fatalf("sync error = %v", err)
+	}
+	metric := syncSourceOperationDurationMetric.WithLabelValues(remote.ID(), "sync", syncMetricResult(err)).(prometheus.Metric)
+	if got := metricValue(t, metric); got != 1 {
+		t.Fatalf("failed sync count = %v, want 1", got)
+	}
+	unsupported := syncSourceOperationDurationMetric.WithLabelValues(remote.ID(), "sync", "unsupported").(prometheus.Metric)
+	if got := metricValue(t, unsupported); got != 0 {
+		t.Fatalf("unsupported sync count = %v, want 0", got)
 	}
 }

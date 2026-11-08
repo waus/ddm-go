@@ -107,6 +107,7 @@ func deliverToShard(ctx context.Context, peer model.Source, stream proto.StreamI
 	if !covered {
 		return proto.ErrSyncSourceUnavailable
 	}
+	ctx = context.WithValue(ctx, blobPurposeKey{}, BlobReadReplica)
 	blobs, err := peer.GetSyncBlobs(ctx, []proto.SyncBlobID{blob.ID})
 	if err != nil {
 		return err
